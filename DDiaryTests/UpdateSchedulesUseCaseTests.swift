@@ -374,6 +374,41 @@ final class UpdateSchedulesUseCaseTests: XCTestCase {
         XCTAssertTrue(skipped.contains(Self.afterDinnerSlot(day: 17, hour: 0, minute: 30)))
     }
 
+    func test_scheduling_beforeRollover_whenMovedAfterMealReminderHasFired_passesPlannedTime() async throws {
+        // With a 04:00 rollover, 00:10 still belongs to the logical day of the 22:30 dinner.
+        let skipped = try await skippedSlotsPastMidnight(
+            logging: GlucoseMeasurement(
+                timestamp: Self.date(day: 16, hour: 21),
+                value: 5.4,
+                unit: .mmolL,
+                measurementType: .beforeMeal,
+                mealSlot: .dinner
+            ),
+            dayRolloverMinutes: 240,
+            now: Self.date(day: 17, hour: 0, minute: 10)
+        )
+
+        XCTAssertTrue(skipped.contains(Self.afterDinnerSlot(day: 17, hour: 0, minute: 30)))
+    }
+
+    func test_scheduling_sameDay_whenMovedAfterMealReminderHasFired_passesPlannedTime() async throws {
+        // A before-meal value at 17:30 moves the 21:00 after-meal reminder to 19:30.
+        let skipped = try await skippedSlotsPastMidnight(
+            logging: GlucoseMeasurement(
+                timestamp: Self.date(day: 16, hour: 17, minute: 30),
+                value: 5.4,
+                unit: .mmolL,
+                measurementType: .beforeMeal,
+                mealSlot: .dinner
+            ),
+            dinnerHour: 19,
+            dinnerMinute: 0,
+            now: Self.date(day: 16, hour: 20)
+        )
+
+        XCTAssertTrue(skipped.contains(Self.afterDinnerSlot(day: 16, hour: 21, minute: 0)))
+    }
+
     func test_scheduleFromCurrentSettings_whenSettingsLoadFails_doesNotLogAnalytics() async {
         let settings = UserSettings.default()
         let settingsRepository = FixedSettingsRepository(settings: settings)
@@ -409,16 +444,23 @@ final class UpdateSchedulesUseCaseTests: XCTestCase {
         )
     }
 
-    /// Slots the use case excludes when it schedules on 17 February at 00:00 after `measurement`.
-    private func skippedSlotsPastMidnight(logging measurement: GlucoseMeasurement) async throws -> [ScheduledReminder] {
+    /// Slots the use case excludes when it schedules at `now` after `measurement`; by default on
+    /// 17 February at 00:00, past midnight of the day with a 22:30 dinner.
+    private func skippedSlotsPastMidnight(
+        logging measurement: GlucoseMeasurement,
+        dinnerHour: Int = 22,
+        dinnerMinute: Int = 30,
+        dayRolloverMinutes: Int = 0,
+        now: Date = date(day: 17, hour: 0)
+    ) async throws -> [ScheduledReminder] {
         let settings = UserSettings.default()
-        settings.dinnerHour = 22
-        settings.dinnerMinute = 30
+        settings.dinnerHour = dinnerHour
+        settings.dinnerMinute = dinnerMinute
+        settings.dayRolloverMinutes = dayRolloverMinutes
         let measurements = MockMeasurementsRepository()
         try await measurements.insertGlucose(measurement)
         let settingsRepository = FixedSettingsRepository(settings: settings)
         let notificationsRepository = SpyNotificationsRepository()
-        let now = Self.date(day: 17, hour: 0)
         let sut = UpdateSchedulesUseCase(
             settingsRepository: settingsRepository,
             notificationsRepository: notificationsRepository,

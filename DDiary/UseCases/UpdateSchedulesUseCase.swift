@@ -127,27 +127,33 @@ public final class UpdateSchedulesUseCase: SchedulesUpdating {
     }
 
     /// Slots that must not get a planned reminder again: the ones of today and of the previous day
-    /// (its after-meal reminder can still be ahead past midnight) that already have a value.
+    /// (its after-meal reminder can still be ahead past midnight) that already have a value or whose
+    /// moved after-meal reminder has already fired.
     private func completedSlots(at date: Date) async -> [ScheduledReminder] {
         guard let todayOverviewUseCase else { return [] }
         // Today goes first: a missing cycle anchor is persisted from the day being computed.
         let today = await todayOverviewUseCase.compute(today: date)
-        var slots = completedSlots(in: today)
+        var slots = completedSlots(in: today) + expiredMovedSlots(in: today, at: date)
 
         guard let previousDate = calendar.date(byAdding: .day, value: -1, to: date) else { return slots }
         let previous = await todayOverviewUseCase.compute(today: previousDate)
-        slots += completedSlots(in: previous)
-        // A moved after-meal reminder that has already fired is no longer pending, so nothing else
-        // tells the scheduler that it replaced the one at the planned time.
-        if !previous.isFallback {
-            slots += previous.glucoseSlots
-                .filter { !$0.completed && $0.date <= date && abs($0.date.timeIntervalSince($0.plannedDate)) >= 60 }
-                .map { slot in
-                    let kind = ScheduledReminder.Kind.glucose(mealSlot: slot.mealSlot, measurementType: slot.measurementType)
-                    return ScheduledReminder(kind: kind, date: slot.plannedDate)
-                }
-        }
+        slots += completedSlots(in: previous) + expiredMovedSlots(in: previous, at: date)
         return slots
+    }
+
+    /// Planned times of the moved after-meal slots of `overview` whose moved time has passed by `date`.
+    /// A moved reminder that has already fired is no longer pending, so nothing else tells the
+    /// scheduler that it replaced the one at the planned time.
+    private func expiredMovedSlots(in overview: TodayOverview, at date: Date) -> [ScheduledReminder] {
+        // A fallback overview carries no after-meal adjustments.
+        guard !overview.isFallback else { return [] }
+
+        return overview.glucoseSlots
+            .filter { !$0.completed && $0.date <= date && abs($0.date.timeIntervalSince($0.plannedDate)) >= 60 }
+            .map { slot in
+                let kind = ScheduledReminder.Kind.glucose(mealSlot: slot.mealSlot, measurementType: slot.measurementType)
+                return ScheduledReminder(kind: kind, date: slot.plannedDate)
+            }
     }
 
     /// Slots of `overview` that already have a value, including the planned time of moved after-meal slots.
