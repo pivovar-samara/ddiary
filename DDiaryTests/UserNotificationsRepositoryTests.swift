@@ -256,6 +256,348 @@ final class UserNotificationsRepositoryTests: XCTestCase {
         XCTAssertEqual(center.pendingRequests.count, 63)
     }
 
+    // MARK: - Joint BP + glucose scheduling (scheduleAllNotifications)
+
+    func test_scheduleAll_defaultSettingsAtMorning_plansBothKindsForAtLeastSevenDays() async throws {
+        let (center, repository, referenceNow) = makeSharedLimitRepository(hour: 7, minute: 30)
+
+        try await repository.scheduleAllNotifications(settings: UserSettings.default())
+
+        XCTAssertLessThanOrEqual(center.pendingRequests.count, 64)
+        let bpDays = scheduledDayOffsets(center, prefixes: [UserNotificationsRepository.IDs.bpPrefix], from: referenceNow)
+        let glucoseDays = scheduledDayOffsets(center, prefixes: Self.glucosePrefixes, from: referenceNow)
+        XCTAssertGreaterThanOrEqual(bpDays.count, 7)
+        XCTAssertGreaterThanOrEqual(glucoseDays.count, 7)
+        XCTAssertEqual(bpDays.first, 0, "Today is counted")
+        XCTAssertEqual(glucoseDays.first, 0, "Today is counted")
+        XCTAssertLessThanOrEqual(abs((bpDays.last ?? 0) - (glucoseDays.last ?? 0)), 1)
+    }
+
+    func test_scheduleAll_defaultSettingsAtNight_plansGlucoseForTomorrowAndFollowingDays() async throws {
+        let (center, repository, referenceNow) = makeSharedLimitRepository(hour: 22, minute: 30)
+
+        try await repository.scheduleAllNotifications(settings: UserSettings.default())
+
+        XCTAssertLessThanOrEqual(center.pendingRequests.count, 64)
+        let bpDays = scheduledDayOffsets(center, prefixes: [UserNotificationsRepository.IDs.bpPrefix], from: referenceNow)
+        let glucoseDays = scheduledDayOffsets(center, prefixes: Self.glucosePrefixes, from: referenceNow)
+        XCTAssertEqual(glucoseDays.first, 1)
+        XCTAssertGreaterThanOrEqual(glucoseDays.count, 7)
+        XCTAssertGreaterThanOrEqual(bpDays.count, 7)
+        XCTAssertLessThanOrEqual(abs((bpDays.last ?? 0) - (glucoseDays.last ?? 0)), 1)
+    }
+
+    func test_scheduleAll_threeBPTimesPerDay_glucoseCoversTheSameDays() async throws {
+        let (center, repository, referenceNow) = makeSharedLimitRepository(hour: 7, minute: 30)
+        let settings = UserSettings.default()
+        settings.bpTimes = [8 * 60 + 30, 14 * 60, 21 * 60]
+
+        try await repository.scheduleAllNotifications(settings: settings)
+
+        XCTAssertLessThanOrEqual(center.pendingRequests.count, 64)
+        let bpDays = scheduledDayOffsets(center, prefixes: [UserNotificationsRepository.IDs.bpPrefix], from: referenceNow)
+        let glucoseDays = scheduledDayOffsets(center, prefixes: Self.glucosePrefixes, from: referenceNow)
+        XCTAssertFalse(glucoseDays.isEmpty)
+        XCTAssertGreaterThanOrEqual(glucoseDays.count, 6)
+        XCTAssertEqual(bpDays.first, glucoseDays.first)
+        XCTAssertLessThanOrEqual(abs((bpDays.last ?? 0) - (glucoseDays.last ?? 0)), 1)
+    }
+
+    func test_scheduleAll_cycleMode_sharesLimitAndStaysWithinFourWeeks() async throws {
+        let (center, repository, referenceNow) = makeSharedLimitRepository(hour: 7, minute: 30)
+        let settings = UserSettings.default()
+        settings.enableDailyCycleMode = true
+        settings.dailyCycleAnchorDate = Calendar.current.startOfDay(for: referenceNow)
+        settings.bpTimes = [8 * 60 + 30, 14 * 60, 21 * 60]
+
+        try await repository.scheduleAllNotifications(settings: settings)
+
+        XCTAssertLessThanOrEqual(center.pendingRequests.count, 64)
+        let bpDays = scheduledDayOffsets(center, prefixes: [UserNotificationsRepository.IDs.bpPrefix], from: referenceNow)
+        let glucoseDays = scheduledDayOffsets(center, prefixes: Self.glucosePrefixes, from: referenceNow)
+        XCTAssertFalse(bpDays.isEmpty)
+        XCTAssertFalse(glucoseDays.isEmpty)
+        XCTAssertLessThan(max(bpDays.last ?? 0, glucoseDays.last ?? 0), 28)
+        XCTAssertLessThanOrEqual(abs((bpDays.last ?? 0) - (glucoseDays.last ?? 0)), 1)
+    }
+
+    func test_scheduleAll_cycleModeWithFewReminders_horizonIsCappedAtFourWeeks() async throws {
+        let (center, repository, referenceNow) = makeSharedLimitRepository(hour: 7, minute: 30)
+        let settings = UserSettings.default()
+        settings.enableDailyCycleMode = true
+        settings.dailyCycleAnchorDate = Calendar.current.startOfDay(for: referenceNow)
+        settings.bpTimes = []
+
+        try await repository.scheduleAllNotifications(settings: settings)
+
+        let glucoseDays = scheduledDayOffsets(center, prefixes: Self.glucosePrefixes, from: referenceNow)
+        XCTAssertEqual(glucoseDays.last, 27)
+        XCTAssertLessThan(center.pendingRequests.count, 64)
+    }
+
+    func test_scheduleAll_onlyBloodPressureEnabled_horizonIsLimitedOnlyByFourWeeks() async throws {
+        let (center, repository, referenceNow) = makeSharedLimitRepository(hour: 7, minute: 30)
+        let settings = UserSettings.default()
+        settings.enableBeforeMeal = false
+        settings.enableAfterMeal2h = false
+
+        try await repository.scheduleAllNotifications(settings: settings)
+
+        let bpDays = scheduledDayOffsets(center, prefixes: [UserNotificationsRepository.IDs.bpPrefix], from: referenceNow)
+        XCTAssertEqual(bpDays.first, 0)
+        XCTAssertEqual(bpDays.last, 27)
+        XCTAssertEqual(center.pendingRequests.count, 56)
+    }
+
+    func test_scheduleAll_onlyGlucoseEnabled_usesWholeLimit() async throws {
+        let (center, repository, referenceNow) = makeSharedLimitRepository(hour: 7, minute: 30)
+        let settings = UserSettings.default()
+        settings.bpTimes = []
+
+        try await repository.scheduleAllNotifications(settings: settings)
+
+        XCTAssertEqual(center.pendingRequests.count, 64)
+        XCTAssertTrue(scheduledDayOffsets(center, prefixes: [UserNotificationsRepository.IDs.bpPrefix], from: referenceNow).isEmpty)
+        XCTAssertEqual(scheduledDayOffsets(center, prefixes: Self.glucosePrefixes, from: referenceNow).count, 11)
+    }
+
+    func test_scheduleAll_bpOnFewWeekdays_leftoverPlacesGoToLaterDays() async throws {
+        let (center, repository, referenceNow) = makeSharedLimitRepository(hour: 7, minute: 30)
+        let settings = UserSettings.default()
+        // 2026-02-16 is a Monday; BP is active on Mondays only.
+        settings.bpActiveWeekdays = [2]
+
+        try await repository.scheduleAllNotifications(settings: settings)
+
+        XCTAssertEqual(center.pendingRequests.count, 64)
+        let glucoseDays = scheduledDayOffsets(center, prefixes: Self.glucosePrefixes, from: referenceNow)
+        // Six glucose reminders a day plus two BP ones on Monday: more than the fixed 8-day share.
+        XCTAssertGreaterThanOrEqual(glucoseDays.count, 9)
+    }
+
+    func test_scheduleAll_keepsSnoozedAndShiftedRequestsAndCountsThemInLimit() async throws {
+        let (center, repository, _) = makeSharedLimitRepository(hour: 7, minute: 30)
+        let snoozedID = "ddiary.bp.d20260216.0900.snooze.15"
+        let shiftedID = "ddiary.glucose.after.shifted.lunch.d20260216.1530"
+        center.pendingRequests[snoozedID] = makeRequest(id: snoozedID)
+        center.pendingRequests[shiftedID] = makeRequest(id: shiftedID)
+
+        try await repository.scheduleAllNotifications(settings: UserSettings.default())
+
+        XCTAssertNotNil(center.pendingRequests[snoozedID])
+        XCTAssertNotNil(center.pendingRequests[shiftedID])
+        XCTAssertEqual(center.pendingRequests.count, 64)
+    }
+
+    func test_scheduleAll_withFullyOccupiedLimit_schedulesNothingNew() async throws {
+        let (center, repository, _) = makeSharedLimitRepository(hour: 7, minute: 30)
+        for index in 0..<64 {
+            let id = "ddiary.bp.d20260301.0900.snooze.\(index)"
+            center.pendingRequests[id] = makeRequest(id: id)
+        }
+
+        try await repository.scheduleAllNotifications(settings: UserSettings.default())
+
+        XCTAssertEqual(center.pendingRequests.count, 64)
+        XCTAssertTrue(center.pendingRequests.keys.allSatisfy { $0.contains(".snooze.") })
+    }
+
+    func test_scheduleAll_cycleMode_doesNotReaddAfterMealSlotWhenShiftedOneOffIsPending() async throws {
+        let (center, repository, referenceNow) = makeSharedLimitRepository(hour: 7, minute: 30)
+        let settings = UserSettings.default()
+        settings.enableDailyCycleMode = true
+        settings.dailyCycleAnchorDate = Calendar.current.startOfDay(for: referenceNow)
+        let shiftedID = "ddiary.glucose.after.shifted.breakfast.d20260216.1030"
+        center.pendingRequests[shiftedID] = makeRequest(id: shiftedID)
+
+        try await repository.scheduleAllNotifications(settings: settings)
+
+        XCTAssertNil(center.pendingRequests["ddiary.glucose.after.d20260216.1000"])
+        XCTAssertNotNil(center.pendingRequests[shiftedID])
+    }
+
+    func test_scheduleAll_dailyMode_doesNotReaddAfterMealSlotWhenShiftedOneOffIsPending() async throws {
+        let (center, repository, _) = makeSharedLimitRepository(hour: 7, minute: 30)
+        let shiftedID = "ddiary.glucose.after.shifted.breakfast.d20260216.1030"
+        center.pendingRequests[shiftedID] = makeRequest(id: shiftedID)
+
+        try await repository.scheduleAllNotifications(settings: UserSettings.default())
+
+        XCTAssertNil(center.pendingRequests["ddiary.glucose.after.d20260216.1000"])
+        XCTAssertNotNil(center.pendingRequests["ddiary.glucose.after.d20260216.1500"], "Other meals stay planned")
+        XCTAssertNotNil(center.pendingRequests["ddiary.glucose.after.d20260217.1000"], "Other days stay planned")
+    }
+
+    func test_scheduleAll_shiftedPastMidnight_keepsNextDaysAfterDinnerReminder() async throws {
+        let center = FakeNotificationCenter()
+        let referenceNow = date(2026, 2, 17, 0, 20, calendar: .current)
+        let repository = UserNotificationsRepository(center: center, now: { referenceNow }, schedulingWindowDays: 28)
+        let settings = UserSettings.default()
+        settings.dinnerHour = 21
+        settings.dinnerMinute = 0
+        // Before-dinner of the 16th logged at 23:30.
+        let shiftedID = "ddiary.glucose.after.shifted.dinner.d20260217.0130"
+        center.pendingRequests[shiftedID] = makeRequest(id: shiftedID)
+
+        try await repository.scheduleAllNotifications(settings: settings)
+
+        XCTAssertNotNil(center.pendingRequests["ddiary.glucose.after.d20260217.2300"])
+        XCTAssertNotNil(center.pendingRequests[shiftedID])
+    }
+
+    func test_scheduleAll_shiftedPastMidnight_replacesOnlyTheSlotOfItsMealDay() async throws {
+        let (center, repository, _) = makeSharedLimitRepository(hour: 22, minute: 0)
+        let settings = UserSettings.default()
+        settings.dinnerHour = 21
+        settings.dinnerMinute = 0
+        // The snoozed copy stands in for the same slot as the shifted reminder itself.
+        let shiftedID = "ddiary.glucose.after.shifted.dinner.d20260217.0130.snooze.15"
+        center.pendingRequests[shiftedID] = makeRequest(id: shiftedID)
+
+        try await repository.scheduleAllNotifications(settings: settings)
+
+        XCTAssertNil(center.pendingRequests["ddiary.glucose.after.d20260216.2300"])
+        XCTAssertNotNil(center.pendingRequests["ddiary.glucose.after.d20260217.2300"])
+    }
+
+    func test_scheduleAll_shiftedForMealLoggedAfterMidnight_replacesSlotPlannedBeforeIt() async throws {
+        let center = FakeNotificationCenter()
+        center.maxPendingRequests = 64
+        let settings = UserSettings.default()
+        settings.dinnerHour = 23
+        settings.dinnerMinute = 30
+        // Before-dinner of the 16th logged at 00:20 of the 17th.
+        let shiftedID = "ddiary.glucose.after.shifted.dinner.d20260217.0220"
+        center.pendingRequests[shiftedID] = makeRequest(id: shiftedID)
+
+        try await makeRepositoryPastMidnight(center: center, minute: 30).scheduleAllNotifications(settings: settings)
+
+        XCTAssertNil(center.pendingRequests["ddiary.glucose.after.d20260217.0130"])
+        XCTAssertNotNil(center.pendingRequests["ddiary.glucose.after.d20260218.0130"])
+        XCTAssertNotNil(center.pendingRequests[shiftedID])
+    }
+
+    func test_scheduleAll_shiftedForMealLoggedAfterMidnight_keepsSameDaysAfterDinnerReminder() async throws {
+        let center = FakeNotificationCenter()
+        center.maxPendingRequests = 64
+        let settings = UserSettings.default()
+        settings.dinnerHour = 19
+        settings.dinnerMinute = 0
+        let shiftedID = "ddiary.glucose.after.shifted.dinner.d20260217.0220"
+        center.pendingRequests[shiftedID] = makeRequest(id: shiftedID)
+
+        try await makeRepositoryPastMidnight(center: center, minute: 30).scheduleAllNotifications(settings: settings)
+
+        XCTAssertNotNil(center.pendingRequests["ddiary.glucose.after.d20260217.2100"])
+    }
+
+    func test_scheduleAll_cycleModeShiftedForMealLoggedAfterMidnight_replacesSlotPlannedBeforeIt() async throws {
+        let center = FakeNotificationCenter()
+        center.maxPendingRequests = 64
+        let settings = UserSettings.default()
+        settings.dinnerHour = 23
+        settings.dinnerMinute = 30
+        settings.enableDailyCycleMode = true
+        // Two days after the anchor, the 16th, is the dinner day of the cycle.
+        settings.dailyCycleAnchorDate = date(2026, 2, 14, 0, 0, calendar: .current)
+        let shiftedID = "ddiary.glucose.after.shifted.dinner.d20260217.0220"
+        center.pendingRequests[shiftedID] = makeRequest(id: shiftedID)
+
+        try await makeRepositoryPastMidnight(center: center, minute: 30).scheduleAllNotifications(settings: settings)
+
+        XCTAssertNil(center.pendingRequests["ddiary.glucose.after.d20260217.0130"])
+        XCTAssertNotNil(center.pendingRequests["ddiary.glucose.after.d20260221.0130"], "The next dinner day stays planned")
+    }
+
+    func test_scheduleAll_skipsSlotsThatAlreadyHaveAValue() async throws {
+        let (center, repository, referenceNow) = makeSharedLimitRepository(hour: 7, minute: 30)
+        let calendar = Calendar.current
+        let day = calendar.startOfDay(for: referenceNow)
+        let bpSlot = ScheduledReminder(
+            kind: .bloodPressure,
+            date: calendar.date(bySettingHour: 9, minute: 0, second: 0, of: day) ?? day
+        )
+        let beforeBreakfast = ScheduledReminder(
+            kind: .glucose(mealSlot: .breakfast, measurementType: .beforeMeal),
+            date: calendar.date(bySettingHour: 8, minute: 0, second: 0, of: day) ?? day
+        )
+
+        try await repository.scheduleAllNotifications(
+            settings: UserSettings.default(),
+            skipping: [bpSlot, beforeBreakfast]
+        )
+
+        XCTAssertNil(center.pendingRequests["ddiary.bp.d20260216.0900"])
+        XCTAssertNil(center.pendingRequests["ddiary.glucose.before.d20260216.0800"])
+        XCTAssertNotNil(center.pendingRequests["ddiary.bp.d20260216.2100"])
+        XCTAssertNotNil(center.pendingRequests["ddiary.glucose.before.d20260216.1300"])
+        XCTAssertNotNil(center.pendingRequests["ddiary.bp.d20260217.0900"])
+        XCTAssertEqual(center.pendingRequests.count, 64, "Freed places go to later reminders")
+    }
+
+    func test_scheduleAll_replannedPastMidnight_keepsAfterDinnerReminderOfPreviousDay() async throws {
+        let (center, repository, _) = makeSharedLimitRepository(hour: 20, minute: 0)
+        let settings = UserSettings.default()
+        settings.dinnerHour = 22
+        settings.dinnerMinute = 30
+        try await repository.scheduleAllNotifications(settings: settings)
+        XCTAssertNotNil(center.pendingRequests["ddiary.glucose.after.d20260217.0030"])
+
+        try await makeRepositoryPastMidnight(center: center).scheduleAllNotifications(settings: settings)
+
+        XCTAssertNotNil(center.pendingRequests["ddiary.glucose.after.d20260217.0030"])
+        XCTAssertNotNil(center.pendingRequests["ddiary.glucose.after.d20260218.0030"])
+        XCTAssertNil(center.pendingRequests["ddiary.glucose.before.d20260216.2230"], "Elapsed slots stay out")
+        XCTAssertEqual(center.pendingRequests.count, 64)
+    }
+
+    func test_scheduleAll_cycleModeReplannedPastMidnight_keepsAfterDinnerReminderOfPreviousDay() async throws {
+        let (center, repository, referenceNow) = makeSharedLimitRepository(hour: 20, minute: 0)
+        let settings = UserSettings.default()
+        settings.dinnerHour = 22
+        settings.dinnerMinute = 30
+        settings.enableDailyCycleMode = true
+        // Two days after the anchor is the dinner day of the cycle.
+        settings.dailyCycleAnchorDate = Calendar.current.date(
+            byAdding: .day, value: -2, to: Calendar.current.startOfDay(for: referenceNow)
+        )
+        try await repository.scheduleAllNotifications(settings: settings)
+        XCTAssertNotNil(center.pendingRequests["ddiary.glucose.after.d20260217.0030"])
+
+        try await makeRepositoryPastMidnight(center: center).scheduleAllNotifications(settings: settings)
+
+        XCTAssertNotNil(center.pendingRequests["ddiary.glucose.after.d20260217.0030"])
+    }
+
+    func test_scheduleAll_pastMidnight_skipsAfterDinnerSlotOfPreviousDayThatHasAValue() async throws {
+        let center = FakeNotificationCenter()
+        let settings = UserSettings.default()
+        settings.dinnerHour = 22
+        settings.dinnerMinute = 30
+        let slot = ScheduledReminder(
+            kind: .glucose(mealSlot: .dinner, measurementType: .afterMeal2h),
+            date: date(2026, 2, 17, 0, 30, calendar: .current)
+        )
+
+        try await makeRepositoryPastMidnight(center: center)
+            .scheduleAllNotifications(settings: settings, skipping: [slot])
+
+        XCTAssertNil(center.pendingRequests["ddiary.glucose.after.d20260217.0030"])
+        XCTAssertNotNil(center.pendingRequests["ddiary.glucose.after.d20260218.0030"])
+    }
+
+    func test_scheduleAll_removesStalePlannedRequests() async throws {
+        let (center, repository, _) = makeSharedLimitRepository(hour: 7, minute: 30)
+        center.pendingRequests["ddiary.bp.legacy"] = makeRequest(id: "ddiary.bp.legacy")
+        center.pendingRequests["ddiary.glucose.before.legacy"] = makeRequest(id: "ddiary.glucose.before.legacy")
+
+        try await repository.scheduleAllNotifications(settings: UserSettings.default())
+
+        XCTAssertNil(center.pendingRequests["ddiary.bp.legacy"])
+        XCTAssertNil(center.pendingRequests["ddiary.glucose.before.legacy"])
+        XCTAssertEqual(center.pendingRequests.count, 64)
+    }
+
     func test_cancelPlannedGlucoseNotification_cycleIdentifier_removesPendingAndDelivered() async {
         let center = FakeNotificationCenter()
         let repository = UserNotificationsRepository(center: center)
@@ -1280,6 +1622,66 @@ final class UserNotificationsRepositoryTests: XCTestCase {
             mealSlotRawValue: nil,
             measurementTypeRawValue: nil
         )
+    }
+
+    private static let glucosePrefixes = [
+        UserNotificationsRepository.IDs.glucoseBeforePrefix,
+        UserNotificationsRepository.IDs.glucoseAfterPrefix,
+        UserNotificationsRepository.IDs.glucoseBedtimePrefix,
+    ]
+
+    /// Repository over a center that refuses requests past the system limit of 64, with a fixed clock
+    /// on Monday 2026-02-16 at the given time and the production 28-day horizon.
+    private func makeSharedLimitRepository(
+        hour: Int,
+        minute: Int
+    ) -> (center: FakeNotificationCenter, repository: UserNotificationsRepository, now: Date) {
+        let center = FakeNotificationCenter()
+        center.maxPendingRequests = 64
+        let calendar = Calendar.current
+        let referenceNow = calendar.date(
+            from: DateComponents(year: 2026, month: 2, day: 16, hour: hour, minute: minute)
+        ) ?? Date()
+        let repository = UserNotificationsRepository(
+            center: center,
+            calendar: calendar,
+            now: { referenceNow },
+            schedulingWindowDays: 28
+        )
+        return (center, repository, referenceNow)
+    }
+
+    /// Same setup as `makeSharedLimitRepository`, `minute` minutes into Tuesday 2026-02-17.
+    private func makeRepositoryPastMidnight(
+        center: FakeNotificationCenter,
+        minute: Int = 10
+    ) -> UserNotificationsRepository {
+        let referenceNow = date(2026, 2, 17, 0, minute, calendar: .current)
+        return UserNotificationsRepository(center: center, now: { referenceNow }, schedulingWindowDays: 28)
+    }
+
+    /// Sorted, distinct day offsets (0 = the day of `reference`) of the pending requests with these prefixes.
+    private func scheduledDayOffsets(
+        _ center: FakeNotificationCenter,
+        prefixes: [String],
+        from reference: Date
+    ) -> [Int] {
+        let calendar = Calendar.current
+        let startOfReference = calendar.startOfDay(for: reference)
+        let offsets = center.pendingRequests.values
+            .filter { request in prefixes.contains { request.identifier.hasPrefix($0) } }
+            .compactMap { request -> Int? in
+                guard
+                    let trigger = request.trigger as? UNCalendarNotificationTrigger,
+                    let fireDate = calendar.date(from: trigger.dateComponents)
+                else { return nil }
+                return calendar.dateComponents(
+                    [.day],
+                    from: startOfReference,
+                    to: calendar.startOfDay(for: fireDate)
+                ).day
+            }
+        return Array(Set(offsets)).sorted()
     }
 
     private func makeRequest(id: String) -> UNNotificationRequest {

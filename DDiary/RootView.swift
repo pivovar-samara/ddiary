@@ -19,6 +19,7 @@ private enum RootTab: Hashable {
 
 struct RootView: View {
     @Environment(\.appContainer) private var container: AppContainer
+    @Environment(\.scenePhase) private var scenePhase
     @State private var selectedTab: RootTab = .today
 
     var body: some View {
@@ -76,6 +77,11 @@ struct RootView: View {
             }
             .task {
                 await container.updateSchedulesUseCase.requestAuthorizationAndSchedule()
+            }
+            .onChange(of: scenePhase) { _, newPhase in
+                guard newPhase == .active else { return }
+                // Extends the schedule when a new calendar day began while the app was in the background.
+                Task { await container.updateSchedulesUseCase.refreshSchedulesIfDayChanged() }
             }
         }
     }

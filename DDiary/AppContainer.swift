@@ -195,7 +195,8 @@ struct AppContainer {
         self.updateSchedulesUseCase = UpdateSchedulesUseCase(
             settingsRepository: settingsRepository,
             notificationsRepository: notificationsRepository,
-            analyticsRepository: analyticsRepository
+            analyticsRepository: analyticsRepository,
+            todayOverviewUseCase: getTodayOverviewUseCase
         )
         self.rescheduleGlucoseCycleUseCase = RescheduleGlucoseCycleUseCase(
             settingsRepository: settingsRepository,
