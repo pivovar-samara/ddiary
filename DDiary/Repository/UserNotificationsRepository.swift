@@ -1086,15 +1086,17 @@ struct UserNotificationsRepository: NotificationsRepository, Sendable {
             }
         }
 
+        let shiftedMeals = shiftedMeals(in: pendingIDs)
         return reminders.compactMap { reminder in
             guard reminder.date > baseNow else { return nil }
             let payload = cycleNotificationPayload(for: reminder)
-            // A user-shifted after-meal one-off already stands in for this meal's reminder that day;
+            // A user-shifted after-meal one-off already stands in for this reminder;
             // planning the original time too would ring twice for one slot.
-            if reminder.measurementType == .afterMeal2h, payload.mealSlot != .none {
-                let shiftedDayPrefix = "\(IDs.glucoseAfterPrefix)shifted.\(payload.mealSlot.rawValue)"
-                    + ".\(slotToken(at: reminder.date, calendar: calendar).prefix(9))"
-                if pendingIDs.contains(where: { $0.hasPrefix(shiftedDayPrefix) }) { return nil }
+            if reminder.measurementType == .afterMeal2h,
+               shiftedMeals.contains(
+                   ShiftedMeal(mealSlot: payload.mealSlot, mealDay: mealDay(ofAfterMealAt: reminder.date))
+               ) {
+                return nil
             }
             let content = makeContent(
                 title: payload.title,
@@ -1107,6 +1109,42 @@ struct UserNotificationsRepository: NotificationsRepository, Sendable {
                 request: oneShotRequest(prefix: payload.prefix, at: reminder.date, content: content)
             )
         }
+    }
+
+    /// The meal whose after-meal reminder a shifted one-off replaced.
+    private struct ShiftedMeal: Hashable {
+        let mealSlot: MealSlot
+        let mealDay: Date
+    }
+
+    /// Calendar day of the meal behind an after-meal reminder firing at `date`. A shifted reminder
+    /// fires two hours after the logged before-meal value, so this also gives the day it belongs to
+    /// when the shift carried it past midnight.
+    private func mealDay(ofAfterMealAt date: Date) -> Date {
+        calendar.startOfDay(for: calendar.date(byAdding: .hour, value: -2, to: date) ?? date)
+    }
+
+    /// Meals replaced by the pending shifted one-offs (`…shifted.<meal>.dYYYYMMDD.HHMM`) and their snoozes.
+    private func shiftedMeals(in pendingIDs: Set<String>) -> Set<ShiftedMeal> {
+        let prefix = "\(IDs.glucoseAfterPrefix)shifted."
+        return Set(pendingIDs.compactMap { id -> ShiftedMeal? in
+            guard id.hasPrefix(prefix) else { return nil }
+            let parts = rootIdentifier(id).dropFirst(prefix.count).split(separator: ".")
+            guard
+                parts.count == 3,
+                let mealSlot = MealSlot(rawValue: String(parts[0])),
+                let day = Int(parts[1].dropFirst()),
+                let time = Int(parts[2]),
+                let fireDate = calendar.date(from: DateComponents(
+                    year: day / 10_000,
+                    month: day / 100 % 100,
+                    day: day % 100,
+                    hour: time / 100,
+                    minute: time % 100
+                ))
+            else { return nil }
+            return ShiftedMeal(mealSlot: mealSlot, mealDay: mealDay(ofAfterMealAt: fireDate))
+        })
     }
 
     /// The scheduling window preceded by the previous day, whose late dinner can have its after-meal

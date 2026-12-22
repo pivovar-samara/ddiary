@@ -428,6 +428,38 @@ final class UserNotificationsRepositoryTests: XCTestCase {
         XCTAssertNotNil(center.pendingRequests["ddiary.glucose.after.d20260217.1000"], "Other days stay planned")
     }
 
+    func test_scheduleAll_shiftedPastMidnight_keepsNextDaysAfterDinnerReminder() async throws {
+        let center = FakeNotificationCenter()
+        let referenceNow = date(2026, 2, 17, 0, 20, calendar: .current)
+        let repository = UserNotificationsRepository(center: center, now: { referenceNow }, schedulingWindowDays: 28)
+        let settings = UserSettings.default()
+        settings.dinnerHour = 21
+        settings.dinnerMinute = 0
+        // Before-dinner of the 16th logged at 23:30.
+        let shiftedID = "ddiary.glucose.after.shifted.dinner.d20260217.0130"
+        center.pendingRequests[shiftedID] = makeRequest(id: shiftedID)
+
+        try await repository.scheduleAllNotifications(settings: settings)
+
+        XCTAssertNotNil(center.pendingRequests["ddiary.glucose.after.d20260217.2300"])
+        XCTAssertNotNil(center.pendingRequests[shiftedID])
+    }
+
+    func test_scheduleAll_shiftedPastMidnight_replacesOnlyTheSlotOfItsMealDay() async throws {
+        let (center, repository, _) = makeSharedLimitRepository(hour: 22, minute: 0)
+        let settings = UserSettings.default()
+        settings.dinnerHour = 21
+        settings.dinnerMinute = 0
+        // The snoozed copy stands in for the same slot as the shifted reminder itself.
+        let shiftedID = "ddiary.glucose.after.shifted.dinner.d20260217.0130.snooze.15"
+        center.pendingRequests[shiftedID] = makeRequest(id: shiftedID)
+
+        try await repository.scheduleAllNotifications(settings: settings)
+
+        XCTAssertNil(center.pendingRequests["ddiary.glucose.after.d20260216.2300"])
+        XCTAssertNotNil(center.pendingRequests["ddiary.glucose.after.d20260217.2300"])
+    }
+
     func test_scheduleAll_skipsSlotsThatAlreadyHaveAValue() async throws {
         let (center, repository, referenceNow) = makeSharedLimitRepository(hour: 7, minute: 30)
         let calendar = Calendar.current
