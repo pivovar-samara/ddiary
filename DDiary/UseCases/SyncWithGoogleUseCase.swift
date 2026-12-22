@@ -85,8 +85,13 @@ final class SyncWithGoogleUseCase {
         }
     }
 
+    /// The integration stopped pointing at the spreadsheet a pass is uploading to.
+    private struct SpreadsheetChangedError: Error {}
+
     /// State carried across the passes of a single sync run.
     private struct SyncRun {
+        /// Spreadsheet targeted by the latest pass.
+        var spreadsheetId: String?
         /// Records that failed in this run; they are not sent again until the next one.
         var failedIDs: Set<UUID> = []
         var successCount = 0
@@ -191,7 +196,8 @@ final class SyncWithGoogleUseCase {
     }
 
     /// Check credentials and upload every unsent record that has not failed in this run.
-    /// Returns `false` when the pass was aborted by a problem not tied to a single record.
+    /// Returns `false` when the pass was aborted by a problem not tied to a single record,
+    /// including a change of spreadsheet while the pass was uploading.
     private func performSyncPass(_ run: inout SyncRun) async -> Bool {
         do {
             let integration = try await googleIntegrationRepository.getOrCreate()
@@ -205,6 +211,12 @@ final class SyncWithGoogleUseCase {
                 log("Missing credentials or disabled; aborting")
                 await analyticsRepository.logGoogleSyncFailure(reason: "Integration disabled or missing credentials")
                 return false
+            }
+
+            // A failure against another spreadsheet says nothing about this one.
+            if run.spreadsheetId != spreadsheetId {
+                run.spreadsheetId = spreadsheetId
+                run.failedIDs = []
             }
 
             let credentials = GoogleSheetsCredentials(
@@ -251,6 +263,7 @@ final class SyncWithGoogleUseCase {
                     measurement,
                     id: id,
                     run: &run,
+                    spreadsheetId: spreadsheetId,
                     exists: { try await measurementsRepository.bpMeasurement(id: id) != nil },
                     makeRow: { m in
                         GoogleSheetsBPRow(
@@ -273,6 +286,7 @@ final class SyncWithGoogleUseCase {
                     measurement,
                     id: id,
                     run: &run,
+                    spreadsheetId: spreadsheetId,
                     exists: { try await measurementsRepository.glucoseMeasurement(id: id) != nil },
                     makeRow: { m in
                         GoogleSheetsGlucoseRow(
@@ -290,6 +304,9 @@ final class SyncWithGoogleUseCase {
                 )
             }
             return true
+        } catch is SpreadsheetChangedError {
+            log("Spreadsheet changed during sync; pass aborted")
+            return false
         } catch {
             log("Sync failed: \(error)")
             // Repository-level failure: surface as analytics failure; individual records remain unchanged.
@@ -300,15 +317,19 @@ final class SyncWithGoogleUseCase {
 
     /// Upload one record and store the outcome. The record may be edited or deleted during the upload,
     /// so the outcome is applied only if the record still holds the values that were sent.
+    /// The user may also reconnect to another spreadsheet meanwhile; the outcome then says nothing
+    /// about the new one, so it is dropped and `SpreadsheetChangedError` is thrown.
     private func syncRecord<Measurement: GoogleSyncableMeasurement, Row: Equatable>(
         _ measurement: Measurement,
         id: UUID,
         run: inout SyncRun,
+        spreadsheetId: String,
         exists: () async throws -> Bool,
         makeRow: (Measurement) -> Row,
         upload: (Row) async throws -> Void,
         persist: (Measurement) async throws -> Void
     ) async throws {
+        try await requireCurrentSpreadsheet(spreadsheetId)
         guard try await exists() else { return }
 
         let previousStatus = measurement.googleSyncStatus
@@ -317,6 +338,7 @@ final class SyncWithGoogleUseCase {
         var currentStatus = GoogleSyncStatus.success
         do {
             try await upload(sentRow)
+            try await requireCurrentSpreadsheet(spreadsheetId)
             if try await exists() {
                 // An edit leaves the status `.pending`, as it was before, so compare the values.
                 measurement.googleSyncStatus = makeRow(measurement) == sentRow ? .success : .pending
@@ -327,7 +349,10 @@ final class SyncWithGoogleUseCase {
             }
             log("Synced id=\(id.uuidString)")
             run.successCount += 1
+        } catch let error as SpreadsheetChangedError {
+            throw error
         } catch {
+            try await requireCurrentSpreadsheet(spreadsheetId)
             if try await exists() {
                 let isUnchanged = makeRow(measurement) == sentRow
                 measurement.googleSyncStatus = isUnchanged ? .failed : .pending
@@ -343,6 +368,12 @@ final class SyncWithGoogleUseCase {
 
         run.snapshot?.applyTransition(from: previousStatus, to: currentStatus, syncedAt: Date())
         publishLifecycle(.progress, snapshot: run.snapshot)
+    }
+
+    private func requireCurrentSpreadsheet(_ spreadsheetId: String) async throws {
+        guard try await googleIntegrationRepository.getOrCreate().spreadsheetId == spreadsheetId else {
+            throw SpreadsheetChangedError()
+        }
     }
 
     private func fetchUnsentMeasurements() async throws -> UnsentMeasurements {

@@ -72,6 +72,7 @@ final class UpdateGlucoseMeasurementUseCaseTests: XCTestCase {
             func pendingOrFailedGlucoseSync() async throws -> [GlucoseMeasurement] {
                 try await base.pendingOrFailedGlucoseSync()
             }
+            func resetSyncedMeasurementsToPending() async throws { try await base.resetSyncedMeasurementsToPending() }
         }
 
         let repo = ThrowingUpdateGlucoseRepo()

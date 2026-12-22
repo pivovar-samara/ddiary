@@ -45,6 +45,12 @@ public protocol MeasurementsRepository {
 
     /// Fetch Glucose measurements with pending or failed Google sync status.
     func pendingOrFailedGlucoseSync() async throws -> [GlucoseMeasurement]
+
+    // MARK: Google sync
+
+    /// Mark every BP and Glucose measurement with `.success` status as `.pending`, so that the whole
+    /// history is sent again. Saves once; on failure no status is changed.
+    func resetSyncedMeasurementsToPending() async throws
 }
 
 // MARK: - SettingsRepository

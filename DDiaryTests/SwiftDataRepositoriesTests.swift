@@ -4,6 +4,71 @@ import SwiftData
 
 @MainActor
 final class SwiftDataMeasurementsRepositoryTests: XCTestCase {
+    func test_resetSyncedMeasurementsToPending_changesOnlySyncStatusAndSaves() async throws {
+        let container = try makeInMemoryModelContainer()
+        let repository = SwiftDataMeasurementsRepository(modelContext: ModelContext(container))
+        let timestamp = Date(timeIntervalSince1970: 1_000)
+        let syncedAt = Date(timeIntervalSince1970: 2_000)
+
+        let synced = BPMeasurement(
+            timestamp: timestamp,
+            systolic: 121,
+            diastolic: 81,
+            pulse: 71,
+            comment: "synced",
+            isLinkedToSchedule: true,
+            googleSyncStatus: .success,
+            googleLastSyncAt: syncedAt
+        )
+        let failed = BPMeasurement(
+            timestamp: timestamp.addingTimeInterval(1),
+            systolic: 140,
+            diastolic: 90,
+            pulse: 80,
+            googleSyncStatus: .failed,
+            googleLastError: "quota"
+        )
+        let glucose = GlucoseMeasurement(
+            timestamp: timestamp,
+            value: 6.4,
+            unit: .mmolL,
+            measurementType: .afterMeal2h,
+            mealSlot: .dinner,
+            comment: "glucose",
+            googleSyncStatus: .success,
+            googleLastSyncAt: syncedAt
+        )
+        try await repository.insertBP(synced)
+        try await repository.insertBP(failed)
+        try await repository.insertGlucose(glucose)
+
+        try await repository.resetSyncedMeasurementsToPending()
+
+        // A fresh context sees only what was saved.
+        let fresh = SwiftDataMeasurementsRepository(modelContext: ModelContext(container))
+        let storedBP = try await fresh.bpMeasurements(from: .distantPast, to: .distantFuture)
+        let storedGlucose = try await fresh.glucoseMeasurements(from: .distantPast, to: .distantFuture)
+
+        XCTAssertEqual(storedBP.map(\.googleSyncStatus), [.pending, .failed])
+        XCTAssertEqual(storedBP.map(\.systolic), [121, 140])
+        XCTAssertEqual(storedBP.map(\.diastolic), [81, 90])
+        XCTAssertEqual(storedBP.map(\.pulse), [71, 80])
+        XCTAssertEqual(storedBP.map(\.timestamp), [timestamp, timestamp.addingTimeInterval(1)])
+        XCTAssertEqual(storedBP.first?.comment, "synced")
+        XCTAssertEqual(storedBP.first?.isLinkedToSchedule, true)
+        XCTAssertEqual(storedBP.first?.googleLastSyncAt, syncedAt)
+        XCTAssertEqual(storedBP.last?.googleLastError, "quota")
+
+        XCTAssertEqual(storedGlucose.map(\.googleSyncStatus), [.pending])
+        XCTAssertEqual(storedGlucose.first?.value, 6.4)
+        XCTAssertEqual(storedGlucose.first?.unit, .mmolL)
+        XCTAssertEqual(storedGlucose.first?.measurementType, .afterMeal2h)
+        XCTAssertEqual(storedGlucose.first?.mealSlot, .dinner)
+        XCTAssertEqual(storedGlucose.first?.timestamp, timestamp)
+        XCTAssertEqual(storedGlucose.first?.comment, "glucose")
+        XCTAssertEqual(storedGlucose.first?.googleLastSyncAt, syncedAt)
+    }
+
     func test_bpCrud_rangeAndPendingFailedFiltering() async throws {
         let container = try makeInMemoryModelContainer()
         let repository = SwiftDataMeasurementsRepository(modelContext: ModelContext(container))

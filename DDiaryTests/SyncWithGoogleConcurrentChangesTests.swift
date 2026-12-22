@@ -250,14 +250,123 @@ final class SyncWithGoogleConcurrentChangesTests: XCTestCase {
         XCTAssertEqual(glucose.googleSyncStatus, .success)
     }
 
+    func test_disconnectDuringUpload_leavesRecordsPendingAndStopsSending() async throws {
+        let measurements = MockMeasurementsRepository()
+        let google = MockGoogleIntegrationRepository()
+        let client = GatedGoogleSheetsClient()
+        let sut = try await makeConnectedSUT(google: google, measurements: measurements, client: client)
+        let first = makeBP(systolic: 120, timestamp: Date(timeIntervalSinceNow: -60))
+        let second = makeBP(systolic: 135)
+        try await measurements.insertBP(first)
+        try await measurements.insertBP(second)
+
+        client.upsertPauses = 1
+        let sync = Task { await sut.syncPendingMeasurements() }
+        await client.waitUntilPaused()
+        let integration = try await google.getOrCreate()
+        try await google.clearTokens(integration)
+        client.resume()
+        await sync.value
+
+        XCTAssertEqual(client.bpRows.map(\.systolic), [120])
+        XCTAssertEqual(first.googleSyncStatus, .pending)
+        XCTAssertNil(first.googleLastSyncAt)
+        XCTAssertEqual(second.googleSyncStatus, .pending)
+    }
+
+    func test_reconnectToAnotherSpreadsheetDuringUpload_sendsEverythingToTheNewOne() async throws {
+        let measurements = MockMeasurementsRepository()
+        let google = MockGoogleIntegrationRepository()
+        let client = GatedGoogleSheetsClient()
+        let sut = try await makeConnectedSUT(google: google, measurements: measurements, client: client)
+        let bp = makeBP(systolic: 120)
+        let glucose = makeGlucose(value: 5.6)
+        try await measurements.insertBP(bp)
+        try await measurements.insertGlucose(glucose)
+
+        client.upsertPauses = 2
+        let sync = Task { await sut.syncPendingMeasurements() }
+        await client.waitUntilPaused()
+        try await reconnect(google, to: "sheet-b")
+        await sut.syncPendingMeasurements()
+        client.resume()
+
+        // The upload to the old spreadsheet is over; the record is being sent to the new one.
+        await client.waitUntilPaused()
+        XCTAssertEqual(bp.googleSyncStatus, .pending)
+        client.resume()
+        await sync.value
+
+        XCTAssertEqual(client.bpTargets, ["sheet123", "sheet-b"])
+        XCTAssertEqual(client.glucoseTargets, ["sheet-b"])
+        XCTAssertEqual(bp.googleSyncStatus, .success)
+        XCTAssertEqual(glucose.googleSyncStatus, .success)
+    }
+
+    func test_uploadFailsAfterSpreadsheetChanged_doesNotMarkRecordFailed() async throws {
+        let measurements = MockMeasurementsRepository()
+        let google = MockGoogleIntegrationRepository()
+        let client = GatedGoogleSheetsClient()
+        let sut = try await makeConnectedSUT(google: google, measurements: measurements, client: client)
+        let bp = makeBP(systolic: 120)
+        try await measurements.insertBP(bp)
+
+        client.upsertError = TestError.forced
+        client.upsertPauses = 1
+        let sync = Task { await sut.syncPendingMeasurements() }
+        await client.waitUntilPaused()
+        try await reconnect(google, to: "sheet-b")
+        client.resume()
+        await sync.value
+
+        XCTAssertEqual(bp.googleSyncStatus, .pending)
+        XCTAssertNil(bp.googleLastError)
+    }
+
+    func test_recordFailedForOldSpreadsheet_isSentToTheNewOneInTheSameRun() async throws {
+        let measurements = MockMeasurementsRepository()
+        let google = MockGoogleIntegrationRepository()
+        let client = GatedGoogleSheetsClient()
+        let sut = try await makeConnectedSUT(google: google, measurements: measurements, client: client)
+        let failing = makeBP(systolic: 120, timestamp: Date(timeIntervalSinceNow: -60))
+        let uploading = makeBP(systolic: 135)
+        try await measurements.insertBP(failing)
+        try await measurements.insertBP(uploading)
+
+        client.upsertError = TestError.forced
+        client.upsertPauses = 2
+        let sync = Task { await sut.syncPendingMeasurements() }
+        await client.waitUntilPaused()
+        client.resume()
+        await client.waitUntilPaused()
+        client.upsertError = nil
+        try await reconnect(google, to: "sheet-b")
+        await sut.syncPendingMeasurements()
+        client.resume()
+        await sync.value
+
+        XCTAssertEqual(client.bpRows.map(\.systolic), [120, 135, 120, 135])
+        XCTAssertEqual(client.bpTargets, ["sheet123", "sheet123", "sheet-b", "sheet-b"])
+        XCTAssertEqual(failing.googleSyncStatus, .success)
+        XCTAssertEqual(uploading.googleSyncStatus, .success)
+    }
+
     // MARK: - Helpers
 
+    private func reconnect(_ google: MockGoogleIntegrationRepository, to spreadsheetId: String) async throws {
+        let integration = try await google.getOrCreate()
+        try await google.clearTokens(integration)
+        integration.isEnabled = true
+        integration.spreadsheetId = spreadsheetId
+        try await google.setRefreshToken("token")
+    }
+
     private func makeConnectedSUT(
+        google: MockGoogleIntegrationRepository = MockGoogleIntegrationRepository(),
         measurements: any MeasurementsRepository,
         analytics: MockAnalyticsRepository = MockAnalyticsRepository(),
         client: GatedGoogleSheetsClient
     ) async throws -> SyncWithGoogleUseCase {
-        let google = MockGoogleIntegrationRepository()
         let integration = try await google.getOrCreate()
         integration.isEnabled = true
         integration.spreadsheetId = "sheet123"
@@ -323,6 +432,9 @@ private final class GatedGoogleSheetsClient: GoogleSheetsClient {
     private(set) var ensureCount = 0
     private(set) var bpRows: [GoogleSheetsBPRow] = []
     private(set) var glucoseRows: [GoogleSheetsGlucoseRow] = []
+    /// Spreadsheet each row of `bpRows` / `glucoseRows` was sent to.
+    private(set) var bpTargets: [String] = []
+    private(set) var glucoseTargets: [String] = []
 
     private var suspendedCall: CheckedContinuation<Void, Never>?
     private var pauseWaiter: CheckedContinuation<Void, Never>?
@@ -349,11 +461,13 @@ private final class GatedGoogleSheetsClient: GoogleSheetsClient {
 
     func upsertBloodPressureRow(_ row: GoogleSheetsBPRow, credentials: GoogleSheetsCredentials) async throws {
         bpRows.append(row)
+        bpTargets.append(credentials.spreadsheetId)
         try await finishUpsert()
     }
 
     func upsertGlucoseRow(_ row: GoogleSheetsGlucoseRow, credentials: GoogleSheetsCredentials) async throws {
         glucoseRows.append(row)
+        glucoseTargets.append(credentials.spreadsheetId)
         try await finishUpsert()
     }
 

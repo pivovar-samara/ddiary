@@ -378,4 +378,5 @@ private final class FailingMeasurementsRepository: MeasurementsRepository {
     func glucoseMeasurement(id: UUID) async throws -> GlucoseMeasurement? { nil }
     func glucoseMeasurements(from: Date, to: Date) async throws -> [GlucoseMeasurement] { throw TestError.forced }
     func pendingOrFailedGlucoseSync() async throws -> [GlucoseMeasurement] { [] }
+    func resetSyncedMeasurementsToPending() async throws {}
 }
