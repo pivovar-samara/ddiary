@@ -29,7 +29,8 @@ public final class UpdateSchedulesUseCase: SchedulesUpdating {
     /// Start of the calendar day of the last successful scheduling run; `nil` until the schedule
     /// was built in this process.
     private var lastScheduledDay: Date?
-    private var isRefreshing = false
+    /// The most recently requested scheduling run; the next one starts after it finishes.
+    private var lastSchedulingRun: Task<Void, any Error>?
 
     public init(
         settingsRepository: any SettingsRepository,
@@ -54,10 +55,13 @@ public final class UpdateSchedulesUseCase: SchedulesUpdating {
     public func requestAuthorizationAndSchedule() async {
         guard !isUITesting else { return }
         do {
+            // Outside the queue: an open system prompt must not hold back a reschedule after a save.
             let granted = try await notificationsRepository.requestAuthorization()
             guard granted else { return }
-            let settings = try await settingsRepository.getOrCreate()
-            try await scheduleAll(settings: settings)
+            try await runSerialized {
+                let settings = try await self.settingsRepository.getOrCreate()
+                try await self.scheduleAll(settings: settings)
+            }
         } catch {
             log(error, operation: "requestAuthorizationAndSchedule", policy: .suppressed)
         }
@@ -68,16 +72,16 @@ public final class UpdateSchedulesUseCase: SchedulesUpdating {
     /// forward while the app stays in memory. Does nothing otherwise, and never asks for authorization
     /// or logs schedule analytics.
     public func refreshSchedulesIfDayChanged() async {
-        guard !isUITesting, !isRefreshing else { return }
-        // Not scheduled in this process yet: the launch path (permission request included) owns that.
-        guard let lastScheduledDay else { return }
-        guard !calendar.isDate(lastScheduledDay, inSameDayAs: now()) else { return }
-
-        isRefreshing = true
-        defer { isRefreshing = false }
+        guard !isUITesting else { return }
         do {
-            let settings = try await settingsRepository.getOrCreate()
-            try await scheduleAll(settings: settings)
+            try await runSerialized {
+                // Checked after the earlier runs: one of them may have built today's schedule.
+                // Not scheduled in this process yet: the launch path (permission request included) owns that.
+                guard let lastScheduledDay = self.lastScheduledDay else { return }
+                guard !self.calendar.isDate(lastScheduledDay, inSameDayAs: self.now()) else { return }
+                let settings = try await self.settingsRepository.getOrCreate()
+                try await self.scheduleAll(settings: settings)
+            }
         } catch {
             log(error, operation: "refreshSchedulesIfDayChanged", policy: .suppressed)
         }
@@ -87,9 +91,11 @@ public final class UpdateSchedulesUseCase: SchedulesUpdating {
     /// Call this after saving settings.
     public func scheduleFromCurrentSettings() async throws {
         do {
-            let settings = try await settingsRepository.getOrCreate()
-            try await ensureCycleAnchorIfNeeded(settings: settings)
-            try await scheduleAll(settings: settings)
+            try await runSerialized {
+                let settings = try await self.settingsRepository.getOrCreate()
+                try await self.ensureCycleAnchorIfNeeded(settings: settings)
+                try await self.scheduleAll(settings: settings)
+            }
             await analyticsRepository.logScheduleUpdated(kind: .bloodPressure)
             await analyticsRepository.logScheduleUpdated(kind: .glucose)
         } catch {
@@ -98,6 +104,19 @@ public final class UpdateSchedulesUseCase: SchedulesUpdating {
             await analyticsRepository.logScheduleUpdateFailed(kind: .glucose, reason: reason)
             throw error
         }
+    }
+
+    /// Runs `operation` once every run requested earlier has finished, whether it succeeded or not.
+    /// Runs would otherwise interleave at their suspension points, and an older one could add
+    /// reminders from outdated settings after a newer one has rebuilt the schedule.
+    private func runSerialized(_ operation: @escaping @MainActor () async throws -> Void) async throws {
+        let previous = lastSchedulingRun
+        let run = Task {
+            _ = await previous?.result
+            try await operation()
+        }
+        lastSchedulingRun = run
+        try await run.value
     }
 
     private func scheduleAll(settings: UserSettings) async throws {

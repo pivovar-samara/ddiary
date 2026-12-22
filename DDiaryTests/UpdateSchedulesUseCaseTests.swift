@@ -262,6 +262,66 @@ final class UpdateSchedulesUseCaseTests: XCTestCase {
         XCTAssertEqual(notificationsRepository.cancelAllExceptOneOffRequestsCount, 2)
     }
 
+    // MARK: - Overlapping runs
+
+    func test_scheduleFromCurrentSettings_duringRefresh_runsAfterItAndAppliesLatestSettings() async throws {
+        let clock = TestClock(date: Self.date(day: 16, hour: 10))
+        let settings = UserSettings.default()
+        settings.bedtimeSlotEnabled = true
+        let notificationsRepository = SpyNotificationsRepository()
+        let sut = makeSUT(settings: settings, notificationsRepository: notificationsRepository, clock: clock)
+        await sut.requestAuthorizationAndSchedule()
+
+        clock.date = Self.date(day: 17, hour: 8)
+        notificationsRepository.suspendsNextReschedule = true
+        let refresh = Task { await sut.refreshSchedulesIfDayChanged() }
+        await notificationsRepository.waitUntilRescheduleIsSuspended()
+
+        settings.bedtimeSlotEnabled = false
+        var save: Task<Void, Error>?
+        // Both run on the main actor, so the test resumes only after the save has suspended.
+        await withCheckedContinuation { started in
+            save = Task {
+                started.resume()
+                try await sut.scheduleFromCurrentSettings()
+            }
+        }
+        XCTAssertEqual(notificationsRepository.rescheduleCallCount, 2, "The save must wait for the refresh")
+
+        notificationsRepository.resumeSuspendedReschedule()
+        await refresh.value
+        try await save?.value
+
+        XCTAssertEqual(notificationsRepository.rescheduleCallCount, 3)
+        XCTAssertEqual(notificationsRepository.maxConcurrentRescheduleCount, 1)
+        XCTAssertNil(notificationsRepository.bedtimeTime)
+    }
+
+    func test_refreshSchedulesIfDayChanged_whenCalledConcurrently_reschedulesOnlyOnce() async {
+        let clock = TestClock(date: Self.date(day: 16, hour: 10))
+        let notificationsRepository = SpyNotificationsRepository()
+        let sut = makeSUT(notificationsRepository: notificationsRepository, clock: clock)
+        await sut.requestAuthorizationAndSchedule()
+
+        clock.date = Self.date(day: 17, hour: 8)
+        notificationsRepository.suspendsNextReschedule = true
+        let first = Task { await sut.refreshSchedulesIfDayChanged() }
+        await notificationsRepository.waitUntilRescheduleIsSuspended()
+        var second: Task<Void, Never>?
+        await withCheckedContinuation { started in
+            second = Task {
+                started.resume()
+                await sut.refreshSchedulesIfDayChanged()
+            }
+        }
+
+        notificationsRepository.resumeSuspendedReschedule()
+        await first.value
+        await second?.value
+
+        XCTAssertEqual(notificationsRepository.rescheduleCallCount, 2)
+    }
+
     // MARK: - Completed slots
 
     func test_scheduling_passesSlotsThatAlreadyHaveAValueToTheRepository() async throws {
@@ -336,12 +396,13 @@ final class UpdateSchedulesUseCaseTests: XCTestCase {
     // MARK: - Helpers
 
     private func makeSUT(
+        settings: UserSettings = UserSettings.default(),
         notificationsRepository: SpyNotificationsRepository,
         analyticsRepository: MockAnalyticsRepository = MockAnalyticsRepository(),
         clock: TestClock
     ) -> UpdateSchedulesUseCase {
         UpdateSchedulesUseCase(
-            settingsRepository: FixedSettingsRepository(settings: UserSettings.default()),
+            settingsRepository: FixedSettingsRepository(settings: settings),
             notificationsRepository: notificationsRepository,
             analyticsRepository: analyticsRepository,
             now: { clock.date }
@@ -443,12 +504,42 @@ private final class SpyNotificationsRepository: NotificationsRepository {
     private(set) var glucoseCycleStartDate: Date?
     private(set) var glucoseCycleNumberOfDays: Int?
     private(set) var skippedSlots: [ScheduledReminder] = []
+    /// Makes the next `rescheduleReminders` call wait for `resumeSuspendedReschedule()`.
+    var suspendsNextReschedule = false
+    private(set) var rescheduleCallCount = 0
+    private(set) var maxConcurrentRescheduleCount = 0
+    private var runningRescheduleCount = 0
+    private var suspendedReschedule: CheckedContinuation<Void, Never>?
+    private var suspensionObserver: CheckedContinuation<Void, Never>?
+
+    func waitUntilRescheduleIsSuspended() async {
+        guard suspendedReschedule == nil else { return }
+        await withCheckedContinuation { suspensionObserver = $0 }
+    }
+
+    func resumeSuspendedReschedule() {
+        suspendedReschedule?.resume()
+        suspendedReschedule = nil
+    }
 
     func rescheduleReminders(
         bloodPressure: BloodPressureSchedule?,
         glucose: GlucoseSchedule?,
         skipping completedSlots: [ScheduledReminder]
     ) async throws {
+        rescheduleCallCount += 1
+        runningRescheduleCount += 1
+        maxConcurrentRescheduleCount = max(maxConcurrentRescheduleCount, runningRescheduleCount)
+        defer { runningRescheduleCount -= 1 }
+        if suspendsNextReschedule {
+            suspendsNextReschedule = false
+            await withCheckedContinuation { continuation in
+                suspendedReschedule = continuation
+                suspensionObserver?.resume()
+                suspensionObserver = nil
+            }
+        }
+        // Recorded after the suspension: the run that finishes last defines the schedule.
         skippedSlots = completedSlots
         if let bloodPressure {
             try await rescheduleBloodPressure(times: bloodPressure.times, activeWeekdays: bloodPressure.activeWeekdays)
