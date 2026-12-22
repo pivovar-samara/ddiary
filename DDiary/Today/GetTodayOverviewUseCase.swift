@@ -347,30 +347,20 @@ public final class GetTodayOverviewUseCase {
             }
         }
         if let boundary {
-            planned = planned.map { Self.movedIntoLogicalDay($0, boundary: boundary, calendar: calendar) }
+            planned = planned.map { Self.movedIntoLogicalDay($0, boundary: boundary) }
         }
         return planned.sorted { $0.date < $1.date }
     }
 
-    /// Moves a slot built on the logical day's calendar date to the next date when its meal time
-    /// falls before the rollover. An after-meal slot follows its meal: it is judged by the meal time
-    /// two hours earlier, so a 23:00 dinner keeps its 01:00 after-meal slot on the same logical day.
+    /// Applies `DayBoundary.movedIntoLogicalDay`, the rule the notification planner shares.
     private static func movedIntoLogicalDay(
         _ slot: GlucosePlannedSlot,
-        boundary: DayBoundary,
-        calendar: Calendar
+        boundary: DayBoundary
     ) -> GlucosePlannedSlot {
-        let mealDate = slot.measurementType == .afterMeal2h
-            ? calendar.date(byAdding: .hour, value: -2, to: slot.date) ?? slot.date
-            : slot.date
-        let components = calendar.dateComponents([.hour, .minute], from: mealDate)
-        let mealMinutes = (components.hour ?? 0) * 60 + (components.minute ?? 0)
-        guard boundary.isBeforeRollover(mealMinutes),
-              let moved = calendar.date(byAdding: .day, value: 1, to: slot.date) else { return slot }
-        return GlucosePlannedSlot(
+        GlucosePlannedSlot(
             mealSlot: slot.mealSlot,
             measurementType: slot.measurementType,
-            date: moved,
+            date: boundary.movedIntoLogicalDay(slot.date, measurementType: slot.measurementType),
             completed: slot.completed,
             matchedMeasurementId: slot.matchedMeasurementId
         )

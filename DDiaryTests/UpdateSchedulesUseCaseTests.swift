@@ -173,6 +173,21 @@ final class UpdateSchedulesUseCaseTests: XCTestCase {
             "rescheduleGlucose was called unexpectedly — it must not run in cycle mode")
     }
 
+    func test_scheduleFromCurrentSettings_beforeRollover_anchorsCycleOnLogicalDay() async throws {
+        let settings = UserSettings.default()
+        settings.enableDailyCycleMode = true
+        settings.dayRolloverMinutes = 4 * 60
+        let sut = makeSUT(
+            settings: settings,
+            notificationsRepository: SpyNotificationsRepository(),
+            clock: TestClock(date: Self.date(day: 17, hour: 1))
+        )
+
+        try await sut.scheduleFromCurrentSettings()
+
+        XCTAssertEqual(settings.dailyCycleAnchorDate, Self.date(day: 16, hour: 0))
+    }
+
     // MARK: - Foreground refresh
 
     func test_refreshSchedulesIfDayChanged_whenCalendarDayChanged_reschedulesWithoutAuthorizationOrAnalytics() async {
@@ -584,7 +599,11 @@ private final class SpyNotificationsRepository: NotificationsRepository {
         // Recorded after the suspension: the run that finishes last defines the schedule.
         skippedSlots = completedSlots
         if let bloodPressure {
-            try await rescheduleBloodPressure(times: bloodPressure.times, activeWeekdays: bloodPressure.activeWeekdays)
+            try await rescheduleBloodPressure(
+                times: bloodPressure.times,
+                activeWeekdays: bloodPressure.activeWeekdays,
+                dayRolloverMinutes: bloodPressure.dayRolloverMinutes
+            )
         }
         if let glucose {
             try await rescheduleGlucose(glucose, startingAt: Date())
@@ -598,23 +617,35 @@ private final class SpyNotificationsRepository: NotificationsRepository {
 
     func hasPendingNotificationRequests() async -> Bool { false }
 
-    func scheduleBloodPressure(times: [Int], activeWeekdays: Set<Int>) async throws {
+    func scheduleBloodPressure(times: [Int], activeWeekdays: Set<Int>, dayRolloverMinutes: Int) async throws {
         bpTimes = times
         bpActiveWeekdays = activeWeekdays
     }
 
     func cancelBloodPressure() async {}
 
-    func rescheduleBloodPressure(times: [Int], activeWeekdays: Set<Int>) async throws {
+    func rescheduleBloodPressure(times: [Int], activeWeekdays: Set<Int>, dayRolloverMinutes: Int) async throws {
         bpTimes = times
         bpActiveWeekdays = activeWeekdays
     }
 
-    func scheduleGlucoseBeforeMeal(breakfast: DateComponents, lunch: DateComponents, dinner: DateComponents, isEnabled: Bool) async throws {}
+    func scheduleGlucoseBeforeMeal(
+        breakfast: DateComponents,
+        lunch: DateComponents,
+        dinner: DateComponents,
+        isEnabled: Bool,
+        dayRolloverMinutes: Int
+    ) async throws {}
 
-    func scheduleGlucoseAfterMeal2h(breakfast: DateComponents, lunch: DateComponents, dinner: DateComponents, isEnabled: Bool) async throws {}
+    func scheduleGlucoseAfterMeal2h(
+        breakfast: DateComponents,
+        lunch: DateComponents,
+        dinner: DateComponents,
+        isEnabled: Bool,
+        dayRolloverMinutes: Int
+    ) async throws {}
 
-    func scheduleGlucoseBedtime(isEnabled: Bool, time: DateComponents?) async throws {}
+    func scheduleGlucoseBedtime(isEnabled: Bool, time: DateComponents?, dayRolloverMinutes: Int) async throws {}
 
     func cancelGlucose() async {}
 
@@ -624,7 +655,8 @@ private final class SpyNotificationsRepository: NotificationsRepository {
         dinner: DateComponents,
         enableBeforeMeal: Bool,
         enableAfterMeal2h: Bool,
-        bedtimeTime: DateComponents?
+        bedtimeTime: DateComponents?,
+        dayRolloverMinutes: Int
     ) async throws {
         glucoseBreakfast = breakfast
         glucoseLunch = lunch
@@ -637,7 +669,8 @@ private final class SpyNotificationsRepository: NotificationsRepository {
     func rescheduleGlucoseCycle(
         configuration: GlucoseCycleConfiguration,
         startDate: Date,
-        numberOfDays: Int
+        numberOfDays: Int,
+        dayRolloverMinutes: Int
     ) async throws {
         rescheduleGlucoseCycleCallCount += 1
         glucoseCycleConfiguration = configuration

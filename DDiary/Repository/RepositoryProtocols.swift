@@ -115,10 +115,13 @@ public struct ScheduledReminder: Sendable, Equatable {
 public struct BloodPressureSchedule: Sendable, Equatable {
     public let times: [Int]
     public let activeWeekdays: Set<Int>
+    /// Minutes past midnight at which the logical day begins (see `DayBoundary`).
+    public let dayRolloverMinutes: Int
 
-    public init(times: [Int], activeWeekdays: Set<Int>) {
+    public init(times: [Int], activeWeekdays: Set<Int>, dayRolloverMinutes: Int) {
         self.times = times
         self.activeWeekdays = activeWeekdays
+        self.dayRolloverMinutes = dayRolloverMinutes
     }
 }
 
@@ -131,10 +134,11 @@ public enum GlucoseSchedule: Sendable, Equatable {
         dinner: DateComponents,
         enableBeforeMeal: Bool,
         enableAfterMeal2h: Bool,
-        bedtimeTime: DateComponents?
+        bedtimeTime: DateComponents?,
+        dayRolloverMinutes: Int
     )
-    /// The 4-day cycle, planned for at most `numberOfDays` days from now.
-    case cycle(configuration: GlucoseCycleConfiguration, numberOfDays: Int)
+    /// The 4-day cycle, planned for at most `numberOfDays` logical days from the current one.
+    case cycle(configuration: GlucoseCycleConfiguration, numberOfDays: Int, dayRolloverMinutes: Int)
 }
 
 /// Sendable infrastructure repository for scheduling and managing local notifications.
@@ -147,30 +151,45 @@ public protocol NotificationsRepository: Sendable {
     /// Used to avoid destructive startup rescheduling that would remove snoozed/shifted reminders.
     func hasPendingNotificationRequests() async -> Bool
 
+    // The scheduling methods take `dayRolloverMinutes`: reminders are planned per logical day (see
+    // `DayBoundary`), the same way the Today screen places its slots.
+
     // MARK: Blood Pressure scheduling
 
     /// Schedule repeating notifications for blood pressure times.
     /// - Parameters:
     ///   - times: Minutes since midnight for each desired reminder time (e.g., 9:00 -> 540).
-    ///   - activeWeekdays: Weekday indices (1...7) to schedule on.
-    func scheduleBloodPressure(times: [Int], activeWeekdays: Set<Int>) async throws
+    ///   - activeWeekdays: Weekday indices (1...7) of the logical days to schedule on.
+    func scheduleBloodPressure(times: [Int], activeWeekdays: Set<Int>, dayRolloverMinutes: Int) async throws
 
     /// Cancel all scheduled BP notifications.
     func cancelBloodPressure() async
 
     /// Reschedule BP notifications by cancelling existing ones and scheduling the provided set.
-    func rescheduleBloodPressure(times: [Int], activeWeekdays: Set<Int>) async throws
+    func rescheduleBloodPressure(times: [Int], activeWeekdays: Set<Int>, dayRolloverMinutes: Int) async throws
 
     // MARK: Glucose scheduling
 
     /// Schedule before-meal glucose notifications for breakfast, lunch, and dinner.
-    func scheduleGlucoseBeforeMeal(breakfast: DateComponents, lunch: DateComponents, dinner: DateComponents, isEnabled: Bool) async throws
+    func scheduleGlucoseBeforeMeal(
+        breakfast: DateComponents,
+        lunch: DateComponents,
+        dinner: DateComponents,
+        isEnabled: Bool,
+        dayRolloverMinutes: Int
+    ) async throws
 
     /// Schedule after-meal (2h) glucose notifications for breakfast, lunch, and dinner.
-    func scheduleGlucoseAfterMeal2h(breakfast: DateComponents, lunch: DateComponents, dinner: DateComponents, isEnabled: Bool) async throws
+    func scheduleGlucoseAfterMeal2h(
+        breakfast: DateComponents,
+        lunch: DateComponents,
+        dinner: DateComponents,
+        isEnabled: Bool,
+        dayRolloverMinutes: Int
+    ) async throws
 
     /// Schedule bedtime glucose notification.
-    func scheduleGlucoseBedtime(isEnabled: Bool, time: DateComponents?) async throws
+    func scheduleGlucoseBedtime(isEnabled: Bool, time: DateComponents?, dayRolloverMinutes: Int) async throws
 
     /// Cancel all scheduled glucose notifications (before, after, bedtime).
     func cancelGlucose() async
@@ -184,7 +203,8 @@ public protocol NotificationsRepository: Sendable {
         dinner: DateComponents,
         enableBeforeMeal: Bool,
         enableAfterMeal2h: Bool,
-        bedtimeTime: DateComponents?
+        bedtimeTime: DateComponents?,
+        dayRolloverMinutes: Int
     ) async throws
 
     /// Reschedule glucose notifications in a fixed 4-day cycle:
@@ -192,7 +212,8 @@ public protocol NotificationsRepository: Sendable {
     func rescheduleGlucoseCycle(
         configuration: GlucoseCycleConfiguration,
         startDate: Date,
-        numberOfDays: Int
+        numberOfDays: Int,
+        dayRolloverMinutes: Int
     ) async throws
 
     // MARK: Joint scheduling
@@ -286,7 +307,8 @@ public extension NotificationsRepository {
         if let bloodPressure {
             try await rescheduleBloodPressure(
                 times: bloodPressure.times,
-                activeWeekdays: bloodPressure.activeWeekdays
+                activeWeekdays: bloodPressure.activeWeekdays,
+                dayRolloverMinutes: bloodPressure.dayRolloverMinutes
             )
         }
         if let glucose {
@@ -297,20 +319,22 @@ public extension NotificationsRepository {
     /// Reschedules glucose reminders using whichever granular API matches `schedule`.
     func rescheduleGlucose(_ schedule: GlucoseSchedule, startingAt startDate: Date) async throws {
         switch schedule {
-        case let .daily(breakfast, lunch, dinner, enableBeforeMeal, enableAfterMeal2h, bedtimeTime):
+        case let .daily(breakfast, lunch, dinner, enableBeforeMeal, enableAfterMeal2h, bedtimeTime, dayRolloverMinutes):
             try await rescheduleGlucose(
                 breakfast: breakfast,
                 lunch: lunch,
                 dinner: dinner,
                 enableBeforeMeal: enableBeforeMeal,
                 enableAfterMeal2h: enableAfterMeal2h,
-                bedtimeTime: bedtimeTime
+                bedtimeTime: bedtimeTime,
+                dayRolloverMinutes: dayRolloverMinutes
             )
-        case let .cycle(configuration, numberOfDays):
+        case let .cycle(configuration, numberOfDays, dayRolloverMinutes):
             try await rescheduleGlucoseCycle(
                 configuration: configuration,
                 startDate: startDate,
-                numberOfDays: numberOfDays
+                numberOfDays: numberOfDays,
+                dayRolloverMinutes: dayRolloverMinutes
             )
         }
     }
@@ -324,7 +348,11 @@ public extension NotificationsRepository {
     /// to the granular scheduling API to avoid sending `@Model` instances across actors.
     func scheduleBPNotifications(settings: UserSettings) async throws {
         let schedule = bloodPressureSchedule(from: settings)
-        try await rescheduleBloodPressure(times: schedule.times, activeWeekdays: schedule.activeWeekdays)
+        try await rescheduleBloodPressure(
+            times: schedule.times,
+            activeWeekdays: schedule.activeWeekdays,
+            dayRolloverMinutes: schedule.dayRolloverMinutes
+        )
     }
 
     /// Convenience: Reschedule all Glucose notifications using the provided settings model.
@@ -335,7 +363,11 @@ public extension NotificationsRepository {
 
     /// Blood pressure schedule described by `settings`.
     func bloodPressureSchedule(from settings: UserSettings) -> BloodPressureSchedule {
-        BloodPressureSchedule(times: settings.bpTimes, activeWeekdays: settings.bpActiveWeekdays)
+        BloodPressureSchedule(
+            times: settings.bpTimes,
+            activeWeekdays: settings.bpActiveWeekdays,
+            dayRolloverMinutes: settings.dayRolloverMinutes
+        )
     }
 
     /// Glucose schedule described by `settings`: the 4-day cycle (28 days ahead) or the daily slots.
@@ -347,7 +379,10 @@ public extension NotificationsRepository {
 
         if settings.enableDailyCycleMode {
             let anchorDate = settings.dailyCycleAnchorDate
-                ?? GlucoseCyclePlanner.fallbackAnchorDate(currentCycleIndex: settings.currentCycleIndex)
+                ?? GlucoseCyclePlanner.fallbackAnchorDate(
+                    currentCycleIndex: settings.currentCycleIndex,
+                    referenceDate: DayBoundary(settings: settings).logicalDay(containing: Date())
+                )
             let configuration = GlucoseCycleConfiguration(
                 anchorDate: anchorDate,
                 breakfast: breakfast,
@@ -356,7 +391,11 @@ public extension NotificationsRepository {
                 bedtime: bedtime,
                 overrides: settings.cycleOverrides
             )
-            return .cycle(configuration: configuration, numberOfDays: 28)
+            return .cycle(
+                configuration: configuration,
+                numberOfDays: 28,
+                dayRolloverMinutes: settings.dayRolloverMinutes
+            )
         }
         // Use the user-configured bedtime time when the slot is enabled.
         return .daily(
@@ -365,7 +404,8 @@ public extension NotificationsRepository {
             dinner: dinner,
             enableBeforeMeal: settings.enableBeforeMeal,
             enableAfterMeal2h: settings.enableAfterMeal2h,
-            bedtimeTime: settings.bedtimeSlotEnabled ? bedtime : nil
+            bedtimeTime: settings.bedtimeSlotEnabled ? bedtime : nil,
+            dayRolloverMinutes: settings.dayRolloverMinutes
         )
     }
 

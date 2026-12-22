@@ -389,27 +389,29 @@ private final class SpyNotificationsRepository: NotificationsRepository, @unchec
 
     func hasPendingNotificationRequests() async -> Bool { false }
 
-    func scheduleBloodPressure(times: [Int], activeWeekdays: Set<Int>) async throws {}
+    func scheduleBloodPressure(times: [Int], activeWeekdays: Set<Int>, dayRolloverMinutes: Int) async throws {}
 
     func cancelBloodPressure() async {}
 
-    func rescheduleBloodPressure(times: [Int], activeWeekdays: Set<Int>) async throws {}
+    func rescheduleBloodPressure(times: [Int], activeWeekdays: Set<Int>, dayRolloverMinutes: Int) async throws {}
 
     func scheduleGlucoseBeforeMeal(
         breakfast: DateComponents,
         lunch: DateComponents,
         dinner: DateComponents,
-        isEnabled: Bool
+        isEnabled: Bool,
+        dayRolloverMinutes: Int
     ) async throws {}
 
     func scheduleGlucoseAfterMeal2h(
         breakfast: DateComponents,
         lunch: DateComponents,
         dinner: DateComponents,
-        isEnabled: Bool
+        isEnabled: Bool,
+        dayRolloverMinutes: Int
     ) async throws {}
 
-    func scheduleGlucoseBedtime(isEnabled: Bool, time: DateComponents?) async throws {}
+    func scheduleGlucoseBedtime(isEnabled: Bool, time: DateComponents?, dayRolloverMinutes: Int) async throws {}
 
     func cancelGlucose() async {}
 
@@ -419,13 +421,15 @@ private final class SpyNotificationsRepository: NotificationsRepository, @unchec
         dinner: DateComponents,
         enableBeforeMeal: Bool,
         enableAfterMeal2h: Bool,
-        bedtimeTime: DateComponents?
+        bedtimeTime: DateComponents?,
+        dayRolloverMinutes: Int
     ) async throws {}
 
     func rescheduleGlucoseCycle(
         configuration: GlucoseCycleConfiguration,
         startDate: Date,
-        numberOfDays: Int
+        numberOfDays: Int,
+        dayRolloverMinutes: Int
     ) async throws {}
 
     func scheduleOneOff(
