@@ -178,7 +178,9 @@ public final class UpdateSchedulesUseCase: SchedulesUpdating {
         guard settings.enableDailyCycleMode else { return }
         guard settings.dailyCycleAnchorDate == nil else { return }
         settings.dailyCycleAnchorDate = GlucoseCyclePlanner.fallbackAnchorDate(
-            currentCycleIndex: settings.currentCycleIndex
+            currentCycleIndex: settings.currentCycleIndex,
+            referenceDate: DayBoundary(settings: settings, calendar: calendar).logicalDay(containing: now()),
+            calendar: calendar
         )
         try await settingsRepository.save(settings)
     }

@@ -55,7 +55,7 @@ final class UserNotificationsRepositoryTests: XCTestCase {
             schedulingWindowDays: 4
         )
 
-        try await repository.scheduleBloodPressure(times: [540, 1260], activeWeekdays: [2, 4])
+        try await repository.scheduleBloodPressure(times: [540, 1260], activeWeekdays: [2, 4], dayRolloverMinutes: 0)
 
         let ids = Set(center.pendingRequests.keys)
         XCTAssertEqual(ids, Set([
@@ -91,7 +91,7 @@ final class UserNotificationsRepositoryTests: XCTestCase {
             schedulingWindowDays: 2
         )
 
-        try await repository.scheduleBloodPressure(times: [540], activeWeekdays: [0, 2, 8])
+        try await repository.scheduleBloodPressure(times: [540], activeWeekdays: [0, 2, 8], dayRolloverMinutes: 0)
 
         XCTAssertEqual(Set(center.pendingRequests.keys), ["ddiary.bp.d20260216.0900"])
     }
@@ -111,7 +111,8 @@ final class UserNotificationsRepositoryTests: XCTestCase {
 
         try await repository.scheduleBloodPressure(
             times: [60, 180, 360, 540, 720, 900, 1080, 1260],
-            activeWeekdays: Set(1...7)
+            activeWeekdays: Set(1...7),
+            dayRolloverMinutes: 0
         )
 
         XCTAssertEqual(center.pendingRequests.count, 64)
@@ -134,7 +135,8 @@ final class UserNotificationsRepositoryTests: XCTestCase {
             breakfast: DateComponents(hour: 8, minute: 0),
             lunch: DateComponents(hour: 13, minute: 0),
             dinner: DateComponents(hour: 19, minute: 0),
-            isEnabled: true
+            isEnabled: true,
+            dayRolloverMinutes: 0
         )
 
         let request = try XCTUnwrap(
@@ -182,7 +184,8 @@ final class UserNotificationsRepositoryTests: XCTestCase {
             dinner: DateComponents(hour: 19, minute: 0),
             enableBeforeMeal: true,
             enableAfterMeal2h: false,
-            bedtimeTime: DateComponents(hour: 22, minute: 15)
+            bedtimeTime: DateComponents(hour: 22, minute: 15),
+            dayRolloverMinutes: 0
         )
 
         XCTAssertNotNil(center.pendingRequests["ddiary.bp.legacy"])
@@ -237,7 +240,8 @@ final class UserNotificationsRepositoryTests: XCTestCase {
             dinner: DateComponents(hour: 19, minute: 0),
             enableBeforeMeal: true,
             enableAfterMeal2h: true,
-            bedtimeTime: DateComponents(hour: 22, minute: 15)
+            bedtimeTime: DateComponents(hour: 22, minute: 15),
+            dayRolloverMinutes: 0
         )
 
         let glucoseIDs = Set(center.pendingRequests.keys.filter { $0.hasPrefix("ddiary.glucose.") })
@@ -861,7 +865,8 @@ final class UserNotificationsRepositoryTests: XCTestCase {
         try await repository.rescheduleGlucoseCycle(
             configuration: configuration,
             startDate: startDate,
-            numberOfDays: 4
+            numberOfDays: 4,
+            dayRolloverMinutes: 0
         )
 
         let day1 = calendar.startOfDay(for: startDate)
@@ -1032,7 +1037,8 @@ final class UserNotificationsRepositoryTests: XCTestCase {
         try await repository.rescheduleGlucoseCycle(
             configuration: configuration,
             startDate: startDate,
-            numberOfDays: 4
+            numberOfDays: 4,
+            dayRolloverMinutes: 0
         )
 
         XCTAssertNotNil(center.pendingRequests[snoozedID], "snoozed notification must survive rescheduleGlucoseCycle")
@@ -1080,7 +1086,8 @@ final class UserNotificationsRepositoryTests: XCTestCase {
         try await repository.rescheduleGlucoseCycle(
             configuration: configuration,
             startDate: startDate,
-            numberOfDays: 1
+            numberOfDays: 1,
+            dayRolloverMinutes: 0
         )
 
         // The shifted 21:00 must still be present.
@@ -1099,7 +1106,7 @@ final class UserNotificationsRepositoryTests: XCTestCase {
         let snoozedID = "ddiary.bp.d20260216.0900.snooze.15"
         center.pendingRequests[snoozedID] = makeRequest(id: snoozedID)
 
-        try await repository.rescheduleBloodPressure(times: [540], activeWeekdays: Set(1...7))
+        try await repository.rescheduleBloodPressure(times: [540], activeWeekdays: Set(1...7), dayRolloverMinutes: 0)
 
         XCTAssertNotNil(center.pendingRequests[snoozedID], "snoozed notification must survive rescheduleBloodPressure")
     }
@@ -1419,7 +1426,7 @@ final class UserNotificationsRepositoryTests: XCTestCase {
             schedulingWindowDays: 1
         )
 
-        try await repository.rescheduleBloodPressure(times: [540], activeWeekdays: Set(1...7))
+        try await repository.rescheduleBloodPressure(times: [540], activeWeekdays: Set(1...7), dayRolloverMinutes: 0)
 
         XCTAssertEqual(center.deliveredIdentifiers, [todayID, yesterdayID])
     }
@@ -1739,7 +1746,7 @@ final class UserNotificationsRepositoryTests: XCTestCase {
     }
 }
 
-private final class FakeNotificationCenter: UserNotificationCentering, @unchecked Sendable {
+final class FakeNotificationCenter: UserNotificationCentering, @unchecked Sendable {
     /// Stable sentinel date used when auto-populating delivered records from `deliveredIdentifiers`.
     /// Fixed to 2001-01-01 00:00:00 UTC so tests that rely on this path are not time-dependent.
     static let defaultDeliveredDate = Date(timeIntervalSinceReferenceDate: 0)

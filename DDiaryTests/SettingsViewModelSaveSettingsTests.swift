@@ -378,6 +378,49 @@ final class SettingsViewModelSaveSettingsTests: XCTestCase {
         )
     }
 
+    func test_cycleSlotSwitch_beforeRollover_matchesTodayScreen() async throws {
+        let settingsRepository = SpySettingsRepository()
+        let measurementsRepository = MockMeasurementsRepository()
+        let sut = makeSUT(
+            settingsRepository: settingsRepository,
+            measurementsRepository: measurementsRepository,
+            schedulesUpdater: SpySchedulesUpdater()
+        )
+        let today = GetTodayOverviewUseCase(
+            measurementsRepository: measurementsRepository,
+            settingsRepository: settingsRepository
+        )
+        let calendar = Calendar.current
+        // 2027-03-01 is a Monday; 01:00 on Tuesday still belongs to it with a 04:00 rollover.
+        let monday = try XCTUnwrap(calendar.date(from: DateComponents(year: 2027, month: 3, day: 1)))
+        let tuesdayNight = try XCTUnwrap(calendar.date(from: DateComponents(year: 2027, month: 3, day: 2, hour: 1)))
+        let settings = try await settingsRepository.getOrCreate()
+        settings.dayRolloverMinutes = 4 * 60
+        settings.enableDailyCycleMode = true
+        settings.dailyCycleAnchorDate = monday
+        await sut.loadSettings()
+
+        XCTAssertEqual(sut.dailyCycleCurrentSlot(today: tuesdayNight), .breakfast)
+
+        await sut.applyDailyCycleTarget(.dinner, today: tuesdayNight)
+
+        XCTAssertEqual(sut.dailyCycleCurrentSlot(today: tuesdayNight), .dinner)
+        XCTAssertEqual(
+            settingsRepository.savedSettings?.dailyCycleAnchorDate,
+            calendar.date(byAdding: .day, value: -GlucoseCycleStep.dinnerDay.rawValue, to: monday)
+        )
+        let afterApply = await today.compute(today: tuesdayNight)
+        XCTAssertEqual(afterApply.glucoseSlots.first?.mealSlot, .dinner)
+
+        sut.bedtimeSlotEnabled = true
+        sut.switchDailyCycleTargetForward(today: tuesdayNight)
+        await sut.saveSettings()
+
+        XCTAssertEqual(sut.dailyCycleCurrentSlot(today: tuesdayNight), MealSlot.none)
+        let afterSwitch = await today.compute(today: tuesdayNight)
+        XCTAssertEqual(afterSwitch.glucoseSlots.map(\.measurementType), [.bedtime])
+    }
+
     func test_glucoseThresholdHelpers_convertValuesAndRangesForMgdl() async throws {
         let settingsRepository = SpySettingsRepository()
         let updater = SpySchedulesUpdater()

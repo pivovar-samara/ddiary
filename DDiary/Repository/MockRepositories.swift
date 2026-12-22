@@ -151,22 +151,24 @@ final class InMemoryTokenStorage: TokenStorage {
 struct SilentNotificationsRepository: NotificationsRepository, Sendable {
     func requestAuthorization() async throws -> Bool { false }
     func hasPendingNotificationRequests() async -> Bool { false }
-    func scheduleBloodPressure(times _: [Int], activeWeekdays _: Set<Int>) async throws {}
+    func scheduleBloodPressure(times _: [Int], activeWeekdays _: Set<Int>, dayRolloverMinutes _: Int) async throws {}
     func cancelBloodPressure() async {}
-    func rescheduleBloodPressure(times _: [Int], activeWeekdays _: Set<Int>) async throws {}
+    func rescheduleBloodPressure(times _: [Int], activeWeekdays _: Set<Int>, dayRolloverMinutes _: Int) async throws {}
     func scheduleGlucoseBeforeMeal(
         breakfast _: DateComponents,
         lunch _: DateComponents,
         dinner _: DateComponents,
-        isEnabled _: Bool
+        isEnabled _: Bool,
+        dayRolloverMinutes _: Int
     ) async throws {}
     func scheduleGlucoseAfterMeal2h(
         breakfast _: DateComponents,
         lunch _: DateComponents,
         dinner _: DateComponents,
-        isEnabled _: Bool
+        isEnabled _: Bool,
+        dayRolloverMinutes _: Int
     ) async throws {}
-    func scheduleGlucoseBedtime(isEnabled _: Bool, time _: DateComponents?) async throws {}
+    func scheduleGlucoseBedtime(isEnabled _: Bool, time _: DateComponents?, dayRolloverMinutes _: Int) async throws {}
     func cancelGlucose() async {}
     func rescheduleGlucose(
         breakfast _: DateComponents,
@@ -174,12 +176,14 @@ struct SilentNotificationsRepository: NotificationsRepository, Sendable {
         dinner _: DateComponents,
         enableBeforeMeal _: Bool,
         enableAfterMeal2h _: Bool,
-        bedtimeTime _: DateComponents?
+        bedtimeTime _: DateComponents?,
+        dayRolloverMinutes _: Int
     ) async throws {}
     func rescheduleGlucoseCycle(
         configuration _: GlucoseCycleConfiguration,
         startDate _: Date,
-        numberOfDays _: Int
+        numberOfDays _: Int,
+        dayRolloverMinutes _: Int
     ) async throws {}
     func scheduleOneOff(
         at _: Date,

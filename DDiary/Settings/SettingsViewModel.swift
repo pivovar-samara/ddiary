@@ -66,7 +66,12 @@ final class SettingsViewModel {
     var bedtimeHour: Int = 22
     var bedtimeMinute: Int = 0
     /// Minutes past midnight at which Today switches to the next day's slots.
-    var dayRolloverMinutes: Int = 0
+    var dayRolloverMinutes: Int = 0 {
+        didSet {
+            guard oldValue != dayRolloverMinutes else { return }
+            syncDailyCycleDisplaySlot()
+        }
+    }
 
     // Blood pressure reminder times (minutes since midnight) and active weekdays (1...7)
     var bpTimes: [Int] = []
@@ -328,12 +333,12 @@ final class SettingsViewModel {
         defer { isSwitchingCycleTarget = false }
 
         let calendar = Calendar.current
-        let startOfToday = calendar.startOfDay(for: today)
-        if let newAnchor = calendar.date(byAdding: .day, value: -targetStep.rawValue, to: startOfToday) {
+        let logicalToday = logicalDay(containing: today)
+        if let newAnchor = calendar.date(byAdding: .day, value: -targetStep.rawValue, to: logicalToday) {
             dailyCycleAnchorDate = newAnchor
         }
-        let pruned = GlucoseCyclePlanner.pruneOverrides(cycleOverrides, today: today, calendar: calendar)
-        cycleOverrides = GlucoseCyclePlanner.dropFutureAndTodayOverrides(pruned, today: today, calendar: calendar)
+        let pruned = GlucoseCyclePlanner.pruneOverrides(cycleOverrides, today: logicalToday, calendar: calendar)
+        cycleOverrides = GlucoseCyclePlanner.dropFutureAndTodayOverrides(pruned, today: logicalToday, calendar: calendar)
         dailyCycleDisplaySlot = mealSlot
         await enqueueSettingsSave()
     }
@@ -380,7 +385,8 @@ final class SettingsViewModel {
                 // Set anchor once when first enabled; never overwrite an existing anchor.
                 if dailyCycleAnchorDate == nil {
                     dailyCycleAnchorDate = GlucoseCyclePlanner.fallbackAnchorDate(
-                        currentCycleIndex: currentCycleIndex
+                        currentCycleIndex: currentCycleIndex,
+                        referenceDate: logicalDay(containing: Date())
                     )
                 }
                 settings.dailyCycleAnchorDate = dailyCycleAnchorDate
@@ -422,12 +428,12 @@ final class SettingsViewModel {
         let calendar = Calendar.current
         let nextSlot = dailyCycleNextSlot(today: today)
         guard let nextStep = cycleStep(for: nextSlot) else { return }
-        let startOfToday = calendar.startOfDay(for: today)
-        if let newAnchor = calendar.date(byAdding: .day, value: -nextStep.rawValue, to: startOfToday) {
+        let logicalToday = logicalDay(containing: today)
+        if let newAnchor = calendar.date(byAdding: .day, value: -nextStep.rawValue, to: logicalToday) {
             dailyCycleAnchorDate = newAnchor
         }
-        let pruned = GlucoseCyclePlanner.pruneOverrides(cycleOverrides, today: today, calendar: calendar)
-        cycleOverrides = GlucoseCyclePlanner.dropFutureAndTodayOverrides(pruned, today: today, calendar: calendar)
+        let pruned = GlucoseCyclePlanner.pruneOverrides(cycleOverrides, today: logicalToday, calendar: calendar)
+        cycleOverrides = GlucoseCyclePlanner.dropFutureAndTodayOverrides(pruned, today: logicalToday, calendar: calendar)
         syncDailyCycleDisplaySlot(today: today)
     }
 
@@ -443,7 +449,7 @@ final class SettingsViewModel {
             if dailyCycleAnchorDate == nil {
                 dailyCycleAnchorDate = GlucoseCyclePlanner.fallbackAnchorDate(
                     currentCycleIndex: currentCycleIndex,
-                    referenceDate: today,
+                    referenceDate: logicalDay(containing: today),
                     calendar: Calendar.current
                 )
             }
@@ -762,14 +768,15 @@ final class SettingsViewModel {
     func dailyCycleCurrentSlot(today: Date = Date()) -> MealSlot? {
         guard enableDailyCycleMode else { return nil }
         let calendar = Calendar.current
+        let logicalToday = logicalDay(containing: today)
         let anchor = dailyCycleAnchorDate
             ?? GlucoseCyclePlanner.fallbackAnchorDate(
                 currentCycleIndex: currentCycleIndex,
-                referenceDate: today,
+                referenceDate: logicalToday,
                 calendar: calendar
             )
         let step = GlucoseCyclePlanner.step(
-            on: today, anchorDate: anchor, overrides: cycleOverrides, calendar: calendar
+            on: logicalToday, anchorDate: anchor, overrides: cycleOverrides, calendar: calendar
         )
         return cycleSlot(for: step)
     }
@@ -783,6 +790,11 @@ final class SettingsViewModel {
         guard let currentIndex = order.firstIndex(of: current) else { return .lunch }
         let nextIndex = (currentIndex + 1) % order.count
         return order[nextIndex]
+    }
+
+    /// The day the Today screen treats as "today": before the rollover it is still yesterday's date.
+    private func logicalDay(containing date: Date) -> Date {
+        DayBoundary(rolloverMinutes: dayRolloverMinutes).logicalDay(containing: date)
     }
 
     private func cycleSlot(for step: GlucoseCycleStep) -> MealSlot {

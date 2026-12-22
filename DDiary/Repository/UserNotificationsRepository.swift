@@ -281,7 +281,7 @@ struct UserNotificationsRepository: NotificationsRepository, Sendable {
         return pendingIDs.contains(where: shouldPreservePendingRequestOnStartup)
     }
 
-    func scheduleBloodPressure(times: [Int], activeWeekdays: Set<Int>) async throws {
+    func scheduleBloodPressure(times: [Int], activeWeekdays: Set<Int>, dayRolloverMinutes: Int) async throws {
         let normalizedWeekdays = Set(activeWeekdays.filter { (1...7).contains($0) })
         let normalizedTimes = Array(Set(times))
         guard !normalizedWeekdays.isEmpty, !normalizedTimes.isEmpty else { return }
@@ -292,12 +292,13 @@ struct UserNotificationsRepository: NotificationsRepository, Sendable {
         guard windowDays > 0 else { return }
 
         let baseNow = now()
-        for day in upcomingSchedulingDays(from: baseNow, windowDays: windowDays) {
+        let boundary = dayBoundary(rolloverMinutes: dayRolloverMinutes)
+        for day in upcomingSchedulingDays(from: baseNow, windowDays: windowDays, boundary: boundary) {
             let weekday = calendar.component(.weekday, from: day)
             guard normalizedWeekdays.contains(weekday) else { continue }
             for minutes in normalizedTimes {
                 let hm = minutesToHourMinute(minutes)
-                let fireDate = scheduleDate(on: day, hour: hm.hour, minute: hm.minute)
+                let fireDate = boundary.slotDate(on: day, hour: hm.hour, minute: hm.minute)
                 guard let fireDate, fireDate > baseNow else { continue }
 
                 let comps = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: fireDate)
@@ -318,35 +319,54 @@ struct UserNotificationsRepository: NotificationsRepository, Sendable {
         await removeAll(withPrefixes: [IDs.bpPrefix])
     }
 
-    func rescheduleBloodPressure(times: [Int], activeWeekdays: Set<Int>) async throws {
+    func rescheduleBloodPressure(times: [Int], activeWeekdays: Set<Int>, dayRolloverMinutes: Int) async throws {
         await removeAll(withPrefixes: [IDs.bpPrefix], preservingOneOff: true)
-        try await scheduleBloodPressure(times: times, activeWeekdays: activeWeekdays)
+        try await scheduleBloodPressure(
+            times: times,
+            activeWeekdays: activeWeekdays,
+            dayRolloverMinutes: dayRolloverMinutes
+        )
     }
 
-    func scheduleGlucoseBeforeMeal(breakfast: DateComponents, lunch: DateComponents, dinner: DateComponents, isEnabled: Bool) async throws {
+    func scheduleGlucoseBeforeMeal(
+        breakfast: DateComponents,
+        lunch: DateComponents,
+        dinner: DateComponents,
+        isEnabled: Bool,
+        dayRolloverMinutes: Int
+    ) async throws {
         try await scheduleGlucoseBeforeMeal(
             breakfast: breakfast,
             lunch: lunch,
             dinner: dinner,
             isEnabled: isEnabled,
+            dayRolloverMinutes: dayRolloverMinutes,
             windowDaysOverride: nil
         )
     }
 
-    func scheduleGlucoseAfterMeal2h(breakfast: DateComponents, lunch: DateComponents, dinner: DateComponents, isEnabled: Bool) async throws {
+    func scheduleGlucoseAfterMeal2h(
+        breakfast: DateComponents,
+        lunch: DateComponents,
+        dinner: DateComponents,
+        isEnabled: Bool,
+        dayRolloverMinutes: Int
+    ) async throws {
         try await scheduleGlucoseAfterMeal2h(
             breakfast: breakfast,
             lunch: lunch,
             dinner: dinner,
             isEnabled: isEnabled,
+            dayRolloverMinutes: dayRolloverMinutes,
             windowDaysOverride: nil
         )
     }
 
-    func scheduleGlucoseBedtime(isEnabled: Bool, time: DateComponents?) async throws {
+    func scheduleGlucoseBedtime(isEnabled: Bool, time: DateComponents?, dayRolloverMinutes: Int) async throws {
         try await scheduleGlucoseBedtime(
             isEnabled: isEnabled,
             time: time,
+            dayRolloverMinutes: dayRolloverMinutes,
             windowDaysOverride: nil
         )
     }
@@ -361,7 +381,8 @@ struct UserNotificationsRepository: NotificationsRepository, Sendable {
         dinner: DateComponents,
         enableBeforeMeal: Bool,
         enableAfterMeal2h: Bool,
-        bedtimeTime: DateComponents?
+        bedtimeTime: DateComponents?,
+        dayRolloverMinutes: Int
     ) async throws {
         await removeAll(
             withPrefixes: [IDs.glucoseBeforePrefix, IDs.glucoseAfterPrefix, IDs.glucoseBedtimePrefix],
@@ -382,6 +403,7 @@ struct UserNotificationsRepository: NotificationsRepository, Sendable {
             lunch: lunch,
             dinner: dinner,
             isEnabled: enableBeforeMeal,
+            dayRolloverMinutes: dayRolloverMinutes,
             windowDaysOverride: windowDays
         )
         try await scheduleGlucoseAfterMeal2h(
@@ -389,11 +411,13 @@ struct UserNotificationsRepository: NotificationsRepository, Sendable {
             lunch: lunch,
             dinner: dinner,
             isEnabled: enableAfterMeal2h,
+            dayRolloverMinutes: dayRolloverMinutes,
             windowDaysOverride: windowDays
         )
         try await scheduleGlucoseBedtime(
             isEnabled: bedtimeEnabled,
             time: bedtimeTime,
+            dayRolloverMinutes: dayRolloverMinutes,
             windowDaysOverride: windowDays
         )
     }
@@ -401,7 +425,8 @@ struct UserNotificationsRepository: NotificationsRepository, Sendable {
     func rescheduleGlucoseCycle(
         configuration: GlucoseCycleConfiguration,
         startDate: Date,
-        numberOfDays: Int
+        numberOfDays: Int,
+        dayRolloverMinutes: Int
     ) async throws {
         await removeAll(
             withPrefixes: [IDs.glucoseBeforePrefix, IDs.glucoseAfterPrefix, IDs.glucoseBedtimePrefix],
@@ -410,7 +435,8 @@ struct UserNotificationsRepository: NotificationsRepository, Sendable {
         try await scheduleGlucoseCycle(
             configuration: configuration,
             startDate: startDate,
-            numberOfDays: numberOfDays
+            numberOfDays: numberOfDays,
+            dayRolloverMinutes: dayRolloverMinutes
         )
     }
 
@@ -704,7 +730,8 @@ struct UserNotificationsRepository: NotificationsRepository, Sendable {
     private func scheduleGlucoseCycle(
         configuration: GlucoseCycleConfiguration,
         startDate: Date,
-        numberOfDays: Int
+        numberOfDays: Int,
+        dayRolloverMinutes: Int
     ) async throws {
         let cappedDays = await effectiveWindowDays(
             remindersPerDay: 2,
@@ -712,7 +739,8 @@ struct UserNotificationsRepository: NotificationsRepository, Sendable {
         )
         guard cappedDays > 0 else { return }
         let calendar = self.calendar
-        let startOfWindow = calendar.startOfDay(for: startDate)
+        let boundary = dayBoundary(rolloverMinutes: dayRolloverMinutes)
+        let startOfWindow = boundary.logicalDay(containing: startDate)
 
         // Snapshot pending IDs once so we can skip re-adding cycle slots that
         // already have a user-shifted one-off pending for the same slot/day.
@@ -726,6 +754,7 @@ struct UserNotificationsRepository: NotificationsRepository, Sendable {
         for dayOffset in 0..<cappedDays {
             guard let day = calendar.date(byAdding: .day, value: dayOffset, to: startOfWindow) else { continue }
             let reminders = GlucoseCyclePlanner.reminders(on: day, configuration: configuration, calendar: calendar)
+                .map { movedIntoLogicalDay($0, boundary: boundary) }
                 .filter { $0.date >= startDate }
 
             for reminder in reminders {
@@ -772,6 +801,7 @@ struct UserNotificationsRepository: NotificationsRepository, Sendable {
         lunch: DateComponents,
         dinner: DateComponents,
         isEnabled: Bool,
+        dayRolloverMinutes: Int,
         windowDaysOverride: Int?
     ) async throws {
         guard isEnabled else { return }
@@ -806,9 +836,10 @@ struct UserNotificationsRepository: NotificationsRepository, Sendable {
         guard windowDays > 0 else { return }
 
         let baseNow = now()
-        for day in upcomingSchedulingDays(from: baseNow, windowDays: windowDays) {
+        let boundary = dayBoundary(rolloverMinutes: dayRolloverMinutes)
+        for day in upcomingSchedulingDays(from: baseNow, windowDays: windowDays, boundary: boundary) {
             for (title, body, hour, minute, mealSlot) in items {
-                guard let fireDate = scheduleDate(on: day, hour: hour, minute: minute), fireDate > baseNow else { continue }
+                guard let fireDate = boundary.slotDate(on: day, hour: hour, minute: minute), fireDate > baseNow else { continue }
                 let dc = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: fireDate)
                 let trigger = UNCalendarNotificationTrigger(dateMatching: dc, repeats: false)
                 let id = cycleIdentifier(prefix: IDs.glucoseBeforePrefix, at: fireDate, calendar: calendar)
@@ -829,6 +860,7 @@ struct UserNotificationsRepository: NotificationsRepository, Sendable {
         lunch: DateComponents,
         dinner: DateComponents,
         isEnabled: Bool,
+        dayRolloverMinutes: Int,
         windowDaysOverride: Int?
     ) async throws {
         guard isEnabled else { return }
@@ -863,10 +895,14 @@ struct UserNotificationsRepository: NotificationsRepository, Sendable {
         guard windowDays > 0 else { return }
 
         let baseNow = now()
-        for day in upcomingSchedulingDays(from: baseNow, windowDays: windowDays) {
+        let boundary = dayBoundary(rolloverMinutes: dayRolloverMinutes)
+        for day in upcomingSchedulingDays(from: baseNow, windowDays: windowDays, boundary: boundary) {
             for (title, body, baseHour, baseMinute, mealSlot) in items {
-                guard let mealDate = scheduleDate(on: day, hour: baseHour, minute: baseMinute) else { continue }
-                guard let fireDate = calendar.date(byAdding: .hour, value: 2, to: mealDate), fireDate > baseNow else { continue }
+                guard let mealDate = scheduleDate(on: day, hour: baseHour, minute: baseMinute),
+                      let afterDate = calendar.date(byAdding: .hour, value: 2, to: mealDate)
+                else { continue }
+                let fireDate = boundary.movedIntoLogicalDay(afterDate, measurementType: .afterMeal2h)
+                guard fireDate > baseNow else { continue }
 
                 let dc = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: fireDate)
                 let trigger = UNCalendarNotificationTrigger(dateMatching: dc, repeats: false)
@@ -886,6 +922,7 @@ struct UserNotificationsRepository: NotificationsRepository, Sendable {
     private func scheduleGlucoseBedtime(
         isEnabled: Bool,
         time: DateComponents?,
+        dayRolloverMinutes: Int,
         windowDaysOverride: Int?
     ) async throws {
         guard isEnabled, let time else { return }
@@ -896,9 +933,10 @@ struct UserNotificationsRepository: NotificationsRepository, Sendable {
         guard windowDays > 0 else { return }
 
         let baseNow = now()
-        for day in upcomingSchedulingDays(from: baseNow, windowDays: windowDays) {
+        let boundary = dayBoundary(rolloverMinutes: dayRolloverMinutes)
+        for day in upcomingSchedulingDays(from: baseNow, windowDays: windowDays, boundary: boundary) {
             guard
-                let fireDate = scheduleDate(on: day, hour: time.hour ?? 0, minute: time.minute ?? 0),
+                let fireDate = boundary.slotDate(on: day, hour: time.hour ?? 0, minute: time.minute ?? 0),
                 fireDate > baseNow
             else { continue }
             let dc = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: fireDate)
@@ -1024,11 +1062,12 @@ struct UserNotificationsRepository: NotificationsRepository, Sendable {
         guard !weekdays.isEmpty, !times.isEmpty else { return [] }
 
         var candidates: [ReminderCandidate] = []
-        for day in upcomingSchedulingDays(from: baseNow, windowDays: schedulingWindowDays) {
+        let boundary = dayBoundary(rolloverMinutes: schedule.dayRolloverMinutes)
+        for day in upcomingSchedulingDays(from: baseNow, windowDays: schedulingWindowDays, boundary: boundary) {
             guard weekdays.contains(calendar.component(.weekday, from: day)) else { continue }
             for minutes in times {
                 let hm = minutesToHourMinute(minutes)
-                guard let fireDate = scheduleDate(on: day, hour: hm.hour, minute: hm.minute), fireDate > baseNow else {
+                guard let fireDate = boundary.slotDate(on: day, hour: hm.hour, minute: hm.minute), fireDate > baseNow else {
                     continue
                 }
                 let content = makeContent(
@@ -1054,11 +1093,13 @@ struct UserNotificationsRepository: NotificationsRepository, Sendable {
     ) -> [ReminderCandidate] {
         let reminders: [GlucoseCycleReminder]
         switch schedule {
-        case let .daily(breakfast, lunch, dinner, enableBeforeMeal, enableAfterMeal2h, bedtimeTime):
+        case let .daily(breakfast, lunch, dinner, enableBeforeMeal, enableAfterMeal2h, bedtimeTime, dayRolloverMinutes):
+            let boundary = dayBoundary(rolloverMinutes: dayRolloverMinutes)
             let meals: [(slot: MealSlot, time: DateComponents)] = [
                 (.breakfast, breakfast), (.lunch, lunch), (.dinner, dinner),
             ]
-            reminders = glucoseSchedulingDays(from: baseNow, windowDays: schedulingWindowDays).flatMap { day in
+            let days = glucoseSchedulingDays(from: baseNow, windowDays: schedulingWindowDays, boundary: boundary)
+            reminders = days.flatMap { day in
                 var dayReminders: [GlucoseCycleReminder] = []
                 for meal in meals {
                     guard let mealDate = scheduleDate(on: day, hour: meal.time.hour ?? 0, minute: meal.time.minute ?? 0)
@@ -1080,12 +1121,15 @@ struct UserNotificationsRepository: NotificationsRepository, Sendable {
                         GlucoseCycleReminder(mealSlot: .none, measurementType: .bedtime, date: bedtimeDate)
                     )
                 }
-                return dayReminders
+                return dayReminders.map { movedIntoLogicalDay($0, boundary: boundary) }
             }
-        case let .cycle(configuration, numberOfDays):
+        case let .cycle(configuration, numberOfDays, dayRolloverMinutes):
+            let boundary = dayBoundary(rolloverMinutes: dayRolloverMinutes)
             let windowDays = max(0, min(schedulingWindowDays, numberOfDays))
-            reminders = glucoseSchedulingDays(from: baseNow, windowDays: windowDays).flatMap { day in
+            let days = glucoseSchedulingDays(from: baseNow, windowDays: windowDays, boundary: boundary)
+            reminders = days.flatMap { day in
                 GlucoseCyclePlanner.reminders(on: day, configuration: configuration, calendar: calendar)
+                    .map { movedIntoLogicalDay($0, boundary: boundary) }
             }
         }
 
@@ -1146,11 +1190,11 @@ struct UserNotificationsRepository: NotificationsRepository, Sendable {
         })
     }
 
-    /// The scheduling window preceded by the previous day, whose late dinner can have its after-meal
-    /// reminder still ahead past midnight: a reschedule made in between must plan it again. The rest of
-    /// that day is in the past and is dropped with the other elapsed reminders.
-    private func glucoseSchedulingDays(from referenceDate: Date, windowDays: Int) -> [Date] {
-        let days = upcomingSchedulingDays(from: referenceDate, windowDays: windowDays)
+    /// The scheduling window preceded by the previous logical day, whose late dinner can have its
+    /// after-meal reminder still ahead past the end of that day: a reschedule made in between must plan
+    /// it again. The rest of that day is in the past and is dropped with the other elapsed reminders.
+    private func glucoseSchedulingDays(from referenceDate: Date, windowDays: Int, boundary: DayBoundary) -> [Date] {
+        let days = upcomingSchedulingDays(from: referenceDate, windowDays: windowDays, boundary: boundary)
         guard let first = days.first, let previous = calendar.date(byAdding: .day, value: -1, to: first) else {
             return days
         }
@@ -1186,9 +1230,26 @@ struct UserNotificationsRepository: NotificationsRepository, Sendable {
         return (hour, minute)
     }
 
-    private func upcomingSchedulingDays(from referenceDate: Date, windowDays: Int) -> [Date] {
+    private func dayBoundary(rolloverMinutes: Int) -> DayBoundary {
+        DayBoundary(rolloverMinutes: rolloverMinutes, calendar: calendar)
+    }
+
+    private func movedIntoLogicalDay(
+        _ reminder: GlucoseCycleReminder,
+        boundary: DayBoundary
+    ) -> GlucoseCycleReminder {
+        GlucoseCycleReminder(
+            mealSlot: reminder.mealSlot,
+            measurementType: reminder.measurementType,
+            date: boundary.movedIntoLogicalDay(reminder.date, measurementType: reminder.measurementType)
+        )
+    }
+
+    /// Logical days to plan, starting with the current one: before the rollover that is still
+    /// yesterday's date, whose remaining slots are ahead.
+    private func upcomingSchedulingDays(from referenceDate: Date, windowDays: Int, boundary: DayBoundary) -> [Date] {
         guard windowDays > 0 else { return [] }
-        let startDay = calendar.startOfDay(for: referenceDate)
+        let startDay = boundary.logicalDay(containing: referenceDate)
         return (0..<windowDays).compactMap { dayOffset in
             calendar.date(byAdding: .day, value: dayOffset, to: startDay)
         }
