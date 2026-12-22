@@ -215,11 +215,33 @@ struct DDiaryApp: App {
             switch launchState {
             case let .ready(sharedModelContainer, appContainer, _):
                 RootView()
+                    .modifier(
+                        GoogleSyncOnActivation(
+                            // Test and screenshot runs must never reach the network.
+                            isEnabled: !isUITesting && !usesPrettyData && !analyticsEnvironment.isUnitTesting,
+                            syncUseCase: appContainer.syncWithGoogleUseCase
+                        )
+                    )
                     .appContainer(appContainer)
                     .modelContainer(sharedModelContainer)
             case .failed(let message):
                 StartupErrorView(message: message)
             }
+        }
+    }
+}
+
+/// Sends records left unsent by an earlier run when the app is launched or returns to the foreground.
+private struct GoogleSyncOnActivation: ViewModifier {
+    let isEnabled: Bool
+    let syncUseCase: SyncWithGoogleUseCase
+
+    @Environment(\.scenePhase) private var scenePhase
+
+    func body(content: Content) -> some View {
+        content.onChange(of: scenePhase, initial: true) { _, phase in
+            guard isEnabled, phase == .active else { return }
+            syncUseCase.scheduleSyncIfConnected()
         }
     }
 }

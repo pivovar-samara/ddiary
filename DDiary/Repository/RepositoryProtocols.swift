@@ -454,7 +454,7 @@ public struct GoogleSheetsCredentials: Sendable {
     }
 }
 
-public struct GoogleSheetsBPRow: Sendable {
+public struct GoogleSheetsBPRow: Sendable, Equatable {
     public let id: UUID
     public let timestamp: Date
     public let systolic: Int
@@ -479,7 +479,7 @@ public struct GoogleSheetsBPRow: Sendable {
     }
 }
 
-public struct GoogleSheetsGlucoseRow: Sendable {
+public struct GoogleSheetsGlucoseRow: Sendable, Equatable {
     public let id: UUID
     public let timestamp: Date
     public let value: Double
