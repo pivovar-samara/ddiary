@@ -191,6 +191,9 @@ Usage notes:
 
 struct UserNotificationsRepository: NotificationsRepository, Sendable {
     private static let maxPendingNotificationRequests = 64
+    /// Farthest a planned after-meal reminder can be from the shifted one-off that replaces it. Keeps
+    /// a one-off from taking a slot days away, as cycle mode has one meal's slot only every few days.
+    private static let maxShiftedReminderDistance: TimeInterval = 12 * 60 * 60
     private let center: any UserNotificationCentering
     private let calendar: Calendar
     private let now: @Sendable () -> Date
@@ -1086,18 +1089,14 @@ struct UserNotificationsRepository: NotificationsRepository, Sendable {
             }
         }
 
-        let shiftedMeals = shiftedMeals(in: pendingIDs)
-        return reminders.compactMap { reminder in
-            guard reminder.date > baseNow else { return nil }
-            let payload = cycleNotificationPayload(for: reminder)
-            // A user-shifted after-meal one-off already stands in for this reminder;
+        // Matched before elapsed reminders are dropped: a one-off standing in for one of them must not
+        // take the next day's instead.
+        let replaced = remindersReplacedByShiftedOneOffs(reminders, pendingIDs: pendingIDs)
+        return reminders.enumerated().compactMap { index, reminder in
+            // A user-shifted after-meal one-off already stands in for a replaced reminder;
             // planning the original time too would ring twice for one slot.
-            if reminder.measurementType == .afterMeal2h,
-               shiftedMeals.contains(
-                   ShiftedMeal(mealSlot: payload.mealSlot, mealDay: mealDay(ofAfterMealAt: reminder.date))
-               ) {
-                return nil
-            }
+            guard reminder.date > baseNow, !replaced.contains(index) else { return nil }
+            let payload = cycleNotificationPayload(for: reminder)
             let content = makeContent(
                 title: payload.title,
                 body: payload.body,
@@ -1111,23 +1110,16 @@ struct UserNotificationsRepository: NotificationsRepository, Sendable {
         }
     }
 
-    /// The meal whose after-meal reminder a shifted one-off replaced.
-    private struct ShiftedMeal: Hashable {
-        let mealSlot: MealSlot
-        let mealDay: Date
-    }
-
-    /// Calendar day of the meal behind an after-meal reminder firing at `date`. A shifted reminder
-    /// fires two hours after the logged before-meal value, so this also gives the day it belongs to
-    /// when the shift carried it past midnight.
-    private func mealDay(ofAfterMealAt date: Date) -> Date {
-        calendar.startOfDay(for: calendar.date(byAdding: .hour, value: -2, to: date) ?? date)
-    }
-
-    /// Meals replaced by the pending shifted one-offs (`…shifted.<meal>.dYYYYMMDD.HHMM`) and their snoozes.
-    private func shiftedMeals(in pendingIDs: Set<String>) -> Set<ShiftedMeal> {
+    /// Positions in `reminders` of the after-meal reminders that pending shifted one-offs
+    /// (`…shifted.<meal>.dYYYYMMDD.HHMM`) and their snoozes stand in for. Each one-off replaces the
+    /// reminder of its meal planned nearest to it: the day the value was logged doesn't tell the slot,
+    /// as it may be on the other side of midnight from the planned meal time.
+    private func remindersReplacedByShiftedOneOffs(
+        _ reminders: [GlucoseCycleReminder],
+        pendingIDs: Set<String>
+    ) -> Set<Int> {
         let prefix = "\(IDs.glucoseAfterPrefix)shifted."
-        return Set(pendingIDs.compactMap { id -> ShiftedMeal? in
+        return Set(pendingIDs.compactMap { id -> Int? in
             guard id.hasPrefix(prefix) else { return nil }
             let parts = rootIdentifier(id).dropFirst(prefix.count).split(separator: ".")
             guard
@@ -1143,7 +1135,14 @@ struct UserNotificationsRepository: NotificationsRepository, Sendable {
                     minute: time % 100
                 ))
             else { return nil }
-            return ShiftedMeal(mealSlot: mealSlot, mealDay: mealDay(ofAfterMealAt: fireDate))
+            let distance = { (index: Int) in abs(reminders[index].date.timeIntervalSince(fireDate)) }
+            return reminders.indices
+                .filter { index in
+                    reminders[index].measurementType == .afterMeal2h
+                        && reminders[index].mealSlot == mealSlot
+                        && distance(index) <= Self.maxShiftedReminderDistance
+                }
+                .min { distance($0) < distance($1) }
         })
     }
 

@@ -460,6 +460,55 @@ final class UserNotificationsRepositoryTests: XCTestCase {
         XCTAssertNotNil(center.pendingRequests["ddiary.glucose.after.d20260217.2300"])
     }
 
+    func test_scheduleAll_shiftedForMealLoggedAfterMidnight_replacesSlotPlannedBeforeIt() async throws {
+        let center = FakeNotificationCenter()
+        center.maxPendingRequests = 64
+        let settings = UserSettings.default()
+        settings.dinnerHour = 23
+        settings.dinnerMinute = 30
+        // Before-dinner of the 16th logged at 00:20 of the 17th.
+        let shiftedID = "ddiary.glucose.after.shifted.dinner.d20260217.0220"
+        center.pendingRequests[shiftedID] = makeRequest(id: shiftedID)
+
+        try await makeRepositoryPastMidnight(center: center, minute: 30).scheduleAllNotifications(settings: settings)
+
+        XCTAssertNil(center.pendingRequests["ddiary.glucose.after.d20260217.0130"])
+        XCTAssertNotNil(center.pendingRequests["ddiary.glucose.after.d20260218.0130"])
+        XCTAssertNotNil(center.pendingRequests[shiftedID])
+    }
+
+    func test_scheduleAll_shiftedForMealLoggedAfterMidnight_keepsSameDaysAfterDinnerReminder() async throws {
+        let center = FakeNotificationCenter()
+        center.maxPendingRequests = 64
+        let settings = UserSettings.default()
+        settings.dinnerHour = 19
+        settings.dinnerMinute = 0
+        let shiftedID = "ddiary.glucose.after.shifted.dinner.d20260217.0220"
+        center.pendingRequests[shiftedID] = makeRequest(id: shiftedID)
+
+        try await makeRepositoryPastMidnight(center: center, minute: 30).scheduleAllNotifications(settings: settings)
+
+        XCTAssertNotNil(center.pendingRequests["ddiary.glucose.after.d20260217.2100"])
+    }
+
+    func test_scheduleAll_cycleModeShiftedForMealLoggedAfterMidnight_replacesSlotPlannedBeforeIt() async throws {
+        let center = FakeNotificationCenter()
+        center.maxPendingRequests = 64
+        let settings = UserSettings.default()
+        settings.dinnerHour = 23
+        settings.dinnerMinute = 30
+        settings.enableDailyCycleMode = true
+        // Two days after the anchor, the 16th, is the dinner day of the cycle.
+        settings.dailyCycleAnchorDate = date(2026, 2, 14, 0, 0, calendar: .current)
+        let shiftedID = "ddiary.glucose.after.shifted.dinner.d20260217.0220"
+        center.pendingRequests[shiftedID] = makeRequest(id: shiftedID)
+
+        try await makeRepositoryPastMidnight(center: center, minute: 30).scheduleAllNotifications(settings: settings)
+
+        XCTAssertNil(center.pendingRequests["ddiary.glucose.after.d20260217.0130"])
+        XCTAssertNotNil(center.pendingRequests["ddiary.glucose.after.d20260221.0130"], "The next dinner day stays planned")
+    }
+
     func test_scheduleAll_skipsSlotsThatAlreadyHaveAValue() async throws {
         let (center, repository, referenceNow) = makeSharedLimitRepository(hour: 7, minute: 30)
         let calendar = Calendar.current
@@ -1602,9 +1651,12 @@ final class UserNotificationsRepositoryTests: XCTestCase {
         return (center, repository, referenceNow)
     }
 
-    /// Same setup as `makeSharedLimitRepository`, ten minutes into Tuesday 2026-02-17.
-    private func makeRepositoryPastMidnight(center: FakeNotificationCenter) -> UserNotificationsRepository {
-        let referenceNow = date(2026, 2, 17, 0, 10, calendar: .current)
+    /// Same setup as `makeSharedLimitRepository`, `minute` minutes into Tuesday 2026-02-17.
+    private func makeRepositoryPastMidnight(
+        center: FakeNotificationCenter,
+        minute: Int = 10
+    ) -> UserNotificationsRepository {
+        let referenceNow = date(2026, 2, 17, 0, minute, calendar: .current)
         return UserNotificationsRepository(center: center, now: { referenceNow }, schedulingWindowDays: 28)
     }
 
