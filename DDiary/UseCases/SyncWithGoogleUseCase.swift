@@ -24,12 +24,28 @@ extension Notification.Name {
     nonisolated static let googleSyncLifecycleChanged = Notification.Name("GoogleSyncLifecycleChanged")
 }
 
+/// Sync bookkeeping shared by both measurement models.
+private protocol GoogleSyncableMeasurement: AnyObject {
+    var googleSyncStatus: GoogleSyncStatus { get set }
+    var googleLastError: String? { get set }
+    var googleLastSyncAt: Date? { get set }
+}
+
+extension BPMeasurement: GoogleSyncableMeasurement {}
+extension GlucoseMeasurement: GoogleSyncableMeasurement {}
+
 @MainActor
 final class SyncWithGoogleUseCase {
     private struct SyncStatusSnapshot {
         var pendingCount: Int
         var failedCount: Int
         var lastSyncAt: Date?
+
+        mutating func updateCounts(from unsent: UnsentMeasurements) {
+            let statuses = unsent.bp.map(\.googleSyncStatus) + unsent.glucose.map(\.googleSyncStatus)
+            pendingCount = statuses.filter { $0 == .pending }.count
+            failedCount = statuses.filter { $0 == .failed }.count
+        }
 
         mutating func applyTransition(from previous: GoogleSyncStatus, to current: GoogleSyncStatus, syncedAt: Date) {
             switch previous {
@@ -58,11 +74,32 @@ final class SyncWithGoogleUseCase {
         }
     }
 
+    private struct UnsentMeasurements {
+        let bp: [BPMeasurement]
+        let glucose: [GlucoseMeasurement]
+
+        var isEmpty: Bool { bp.isEmpty && glucose.isEmpty }
+
+        func hasRecords(excluding ids: Set<UUID>) -> Bool {
+            bp.contains { !ids.contains($0.id) } || glucose.contains { !ids.contains($0.id) }
+        }
+    }
+
+    /// State carried across the passes of a single sync run.
+    private struct SyncRun {
+        /// Records that failed in this run; they are not sent again until the next one.
+        var failedIDs: Set<UUID> = []
+        var successCount = 0
+        var failureCount = 0
+        var snapshot: SyncStatusSnapshot?
+    }
+
     private let googleIntegrationRepository: any GoogleIntegrationRepository
     private let measurementsRepository: any MeasurementsRepository
     private let analyticsRepository: any AnalyticsRepository
     private let googleSheetsClient: any GoogleSheetsClient
     private var isSyncInProgress = false
+    private var isFollowUpPassRequested = false
 
     init(
         googleIntegrationRepository: any GoogleIntegrationRepository,
@@ -88,10 +125,12 @@ final class SyncWithGoogleUseCase {
         }
     }
 
-    /// Attempt sync only when integration is connected with required credentials.
-    /// No analytics failure is logged when integration is not connected.
+    /// Attempt sync only when there is something to send and the integration is connected
+    /// with required credentials. No analytics failure is logged when integration is not connected.
     func syncPendingMeasurementsIfConnected() async {
         do {
+            // Checked first so that launch and activation do nothing at all when everything is sent.
+            guard try await !fetchUnsentMeasurements().isEmpty else { return }
             guard try await hasConnectedIntegration() else {
                 log("Auto-sync skipped: integration not connected")
                 return
@@ -103,21 +142,57 @@ final class SyncWithGoogleUseCase {
     }
 
     /// Push pending/failed measurements to Google Sheets and update their sync status.
+    ///
+    /// Records added or edited while the run is uploading are sent by a further pass of the same run.
+    /// A call made while a run is in progress returns immediately and is served by that run.
     func syncPendingMeasurements() async {
         guard !isSyncInProgress else {
-            log("Sync request ignored: sync already in progress")
+            isFollowUpPassRequested = true
+            log("Sync already in progress; follow-up requested")
             return
         }
 
         isSyncInProgress = true
-        defer { isSyncInProgress = false }
-
-        var syncSnapshot: SyncStatusSnapshot?
-        var successCount = 0
-        var failureCount = 0
+        var run = SyncRun()
         publishLifecycle(.started, snapshot: nil)
-        defer { publishLifecycle(.finished, snapshot: syncSnapshot) }
         log("Starting sync")
+
+        var needsAnotherPass = true
+        while needsAnotherPass {
+            isFollowUpPassRequested = false
+            let isPassCompleted = await performSyncPass(&run)
+            let unsent = try? await fetchUnsentMeasurements()
+            if let unsent {
+                run.snapshot?.updateCounts(from: unsent)
+            }
+            // A completed pass leaves work only if records were added or edited meanwhile.
+            // An aborted one is retried only if somebody asked for sync while it was running.
+            needsAnotherPass = isPassCompleted
+                ? unsent?.hasRecords(excluding: run.failedIDs) == true
+                : isFollowUpPassRequested
+        }
+
+        // Released before the analytics calls: a request arriving during them must start a new run.
+        isSyncInProgress = false
+        publishLifecycle(.finished, snapshot: run.snapshot)
+
+        if run.successCount > 0 {
+            await analyticsRepository.logGoogleSyncSuccess()
+        }
+        if run.failureCount > 0 {
+            await analyticsRepository.logGoogleSyncFailure(reason: "row_sync_failed")
+        }
+        if run.successCount > 0 || run.failureCount > 0 {
+            await analyticsRepository.logGoogleSyncFinished(
+                successCount: run.successCount,
+                failureCount: run.failureCount
+            )
+        }
+    }
+
+    /// Check credentials and upload every unsent record that has not failed in this run.
+    /// Returns `false` when the pass was aborted by a problem not tied to a single record.
+    private func performSyncPass(_ run: inout SyncRun) async -> Bool {
         do {
             let integration = try await googleIntegrationRepository.getOrCreate()
             let refreshToken = try await googleIntegrationRepository.getRefreshToken()
@@ -129,7 +204,7 @@ final class SyncWithGoogleUseCase {
             else {
                 log("Missing credentials or disabled; aborting")
                 await analyticsRepository.logGoogleSyncFailure(reason: "Integration disabled or missing credentials")
-                return
+                return false
             }
 
             let credentials = GoogleSheetsCredentials(
@@ -145,114 +220,136 @@ final class SyncWithGoogleUseCase {
                 if isInvalidGrantError(error) {
                     await invalidateIntegrationDueToInvalidGrant(integration: integration)
                     await analyticsRepository.logGoogleSyncFailure(reason: "google_invalid_grant")
-                    return
+                    return false
                 }
                 log("Failed ensuring sheets/headers: \(error)")
                 throw error
             }
 
             // Fetch pending/failed items
-            let pendingBP = try await measurementsRepository.pendingOrFailedBPSync()
-            let pendingGlucose = try await measurementsRepository.pendingOrFailedGlucoseSync()
-            log("Pending BP=\(pendingBP.count) Glucose=\(pendingGlucose.count)")
-            syncSnapshot = SyncStatusSnapshot(
-                pendingCount: pendingBP.filter { $0.googleSyncStatus == .pending }.count
-                    + pendingGlucose.filter { $0.googleSyncStatus == .pending }.count,
-                failedCount: pendingBP.filter { $0.googleSyncStatus == .failed }.count
-                    + pendingGlucose.filter { $0.googleSyncStatus == .failed }.count,
-                lastSyncAt: nil
-            )
-            publishLifecycle(.progress, snapshot: syncSnapshot)
+            let unsent = try await fetchUnsentMeasurements()
+            log("Pending BP=\(unsent.bp.count) Glucose=\(unsent.glucose.count)")
+            var snapshot = run.snapshot ?? SyncStatusSnapshot(pendingCount: 0, failedCount: 0, lastSyncAt: nil)
+            snapshot.updateCounts(from: unsent)
+            run.snapshot = snapshot
+            publishLifecycle(.progress, snapshot: snapshot)
+
+            // Ids are read up front: a record may be deleted while an earlier one is uploading,
+            // and a deleted model must not be read.
+            let bpQueue = unsent.bp
+                .filter { !run.failedIDs.contains($0.id) }
+                .sorted { $0.timestamp < $1.timestamp }
+                .map { (id: $0.id, measurement: $0) }
+            let glucoseQueue = unsent.glucose
+                .filter { !run.failedIDs.contains($0.id) }
+                .sorted { $0.timestamp < $1.timestamp }
+                .map { (id: $0.id, measurement: $0) }
 
             // Sync BP
-            for m in pendingBP.sorted(by: { $0.timestamp < $1.timestamp }) {
-                let previousStatus = m.googleSyncStatus
-                do {
-                    let row = GoogleSheetsBPRow(
-                        id: m.id,
-                        timestamp: m.timestamp,
-                        systolic: m.systolic,
-                        diastolic: m.diastolic,
-                        pulse: m.pulse,
-                        comment: m.comment
-                    )
-                    try await googleSheetsClient.upsertBloodPressureRow(row, credentials: credentials)
-                    m.googleSyncStatus = .success
-                    m.googleLastError = nil
-                    m.googleLastSyncAt = Date()
-                    try await measurementsRepository.updateBP(m)
-                    if let syncedAt = m.googleLastSyncAt {
-                        syncSnapshot?.applyTransition(from: previousStatus, to: m.googleSyncStatus, syncedAt: syncedAt)
-                    }
-                    publishLifecycle(.progress, snapshot: syncSnapshot)
-                    log("BP synced id=\(m.id.uuidString)")
-                    successCount += 1
-                } catch {
-                    m.googleSyncStatus = .failed
-                    m.googleLastError = String(describing: error)
-                    m.googleLastSyncAt = Date()
-                    try? await measurementsRepository.updateBP(m)
-                    if let syncedAt = m.googleLastSyncAt {
-                        syncSnapshot?.applyTransition(from: previousStatus, to: m.googleSyncStatus, syncedAt: syncedAt)
-                    }
-                    publishLifecycle(.progress, snapshot: syncSnapshot)
-                    log("BP sync failed id=\(m.id.uuidString) error=\(m.googleLastError ?? "unknown")")
-                    failureCount += 1
-                }
+            for (id, measurement) in bpQueue {
+                try await syncRecord(
+                    measurement,
+                    id: id,
+                    run: &run,
+                    exists: { try await measurementsRepository.bpMeasurement(id: id) != nil },
+                    makeRow: { m in
+                        GoogleSheetsBPRow(
+                            id: m.id,
+                            timestamp: m.timestamp,
+                            systolic: m.systolic,
+                            diastolic: m.diastolic,
+                            pulse: m.pulse,
+                            comment: m.comment
+                        )
+                    },
+                    upload: { try await googleSheetsClient.upsertBloodPressureRow($0, credentials: credentials) },
+                    persist: { try await measurementsRepository.updateBP($0) }
+                )
             }
 
             // Sync Glucose
-            for m in pendingGlucose.sorted(by: { $0.timestamp < $1.timestamp }) {
-                let previousStatus = m.googleSyncStatus
-                do {
-                    let row = GoogleSheetsGlucoseRow(
-                        id: m.id,
-                        timestamp: m.timestamp,
-                        value: m.value,
-                        unit: m.unit,
-                        measurementType: m.measurementType,
-                        mealSlot: m.mealSlot,
-                        comment: m.comment
-                    )
-                    try await googleSheetsClient.upsertGlucoseRow(row, credentials: credentials)
-                    m.googleSyncStatus = .success
-                    m.googleLastError = nil
-                    m.googleLastSyncAt = Date()
-                    try await measurementsRepository.updateGlucose(m)
-                    if let syncedAt = m.googleLastSyncAt {
-                        syncSnapshot?.applyTransition(from: previousStatus, to: m.googleSyncStatus, syncedAt: syncedAt)
-                    }
-                    publishLifecycle(.progress, snapshot: syncSnapshot)
-                    log("Glucose synced id=\(m.id.uuidString)")
-                    successCount += 1
-                } catch {
-                    m.googleSyncStatus = .failed
-                    m.googleLastError = String(describing: error)
-                    m.googleLastSyncAt = Date()
-                    try? await measurementsRepository.updateGlucose(m)
-                    if let syncedAt = m.googleLastSyncAt {
-                        syncSnapshot?.applyTransition(from: previousStatus, to: m.googleSyncStatus, syncedAt: syncedAt)
-                    }
-                    publishLifecycle(.progress, snapshot: syncSnapshot)
-                    log("Glucose sync failed id=\(m.id.uuidString) error=\(m.googleLastError ?? "unknown")")
-                    failureCount += 1
-                }
+            for (id, measurement) in glucoseQueue {
+                try await syncRecord(
+                    measurement,
+                    id: id,
+                    run: &run,
+                    exists: { try await measurementsRepository.glucoseMeasurement(id: id) != nil },
+                    makeRow: { m in
+                        GoogleSheetsGlucoseRow(
+                            id: m.id,
+                            timestamp: m.timestamp,
+                            value: m.value,
+                            unit: m.unit,
+                            measurementType: m.measurementType,
+                            mealSlot: m.mealSlot,
+                            comment: m.comment
+                        )
+                    },
+                    upload: { try await googleSheetsClient.upsertGlucoseRow($0, credentials: credentials) },
+                    persist: { try await measurementsRepository.updateGlucose($0) }
+                )
             }
-
-            if successCount > 0 {
-                await analyticsRepository.logGoogleSyncSuccess()
-            }
-            if failureCount > 0 {
-                await analyticsRepository.logGoogleSyncFailure(reason: "row_sync_failed")
-            }
-            if successCount > 0 || failureCount > 0 {
-                await analyticsRepository.logGoogleSyncFinished(successCount: successCount, failureCount: failureCount)
-            }
+            return true
         } catch {
             log("Sync failed: \(error)")
             // Repository-level failure: surface as analytics failure; individual records remain unchanged.
             await analyticsRepository.logGoogleSyncFailure(reason: String(describing: error))
+            return false
         }
+    }
+
+    /// Upload one record and store the outcome. The record may be edited or deleted during the upload,
+    /// so the outcome is applied only if the record still holds the values that were sent.
+    private func syncRecord<Measurement: GoogleSyncableMeasurement, Row: Equatable>(
+        _ measurement: Measurement,
+        id: UUID,
+        run: inout SyncRun,
+        exists: () async throws -> Bool,
+        makeRow: (Measurement) -> Row,
+        upload: (Row) async throws -> Void,
+        persist: (Measurement) async throws -> Void
+    ) async throws {
+        guard try await exists() else { return }
+
+        let previousStatus = measurement.googleSyncStatus
+        let sentRow = makeRow(measurement)
+        // Stays `.success` for a record deleted during the upload: it no longer counts as unsent.
+        var currentStatus = GoogleSyncStatus.success
+        do {
+            try await upload(sentRow)
+            if try await exists() {
+                // An edit leaves the status `.pending`, as it was before, so compare the values.
+                measurement.googleSyncStatus = makeRow(measurement) == sentRow ? .success : .pending
+                measurement.googleLastError = nil
+                measurement.googleLastSyncAt = Date()
+                try await persist(measurement)
+                currentStatus = measurement.googleSyncStatus
+            }
+            log("Synced id=\(id.uuidString)")
+            run.successCount += 1
+        } catch {
+            if try await exists() {
+                let isUnchanged = makeRow(measurement) == sentRow
+                measurement.googleSyncStatus = isUnchanged ? .failed : .pending
+                measurement.googleLastError = isUnchanged ? String(describing: error) : nil
+                measurement.googleLastSyncAt = Date()
+                try? await persist(measurement)
+                currentStatus = measurement.googleSyncStatus
+            }
+            log("Sync failed id=\(id.uuidString) error=\(error)")
+            run.failedIDs.insert(id)
+            run.failureCount += 1
+        }
+
+        run.snapshot?.applyTransition(from: previousStatus, to: currentStatus, syncedAt: Date())
+        publishLifecycle(.progress, snapshot: run.snapshot)
+    }
+
+    private func fetchUnsentMeasurements() async throws -> UnsentMeasurements {
+        UnsentMeasurements(
+            bp: try await measurementsRepository.pendingOrFailedBPSync(),
+            glucose: try await measurementsRepository.pendingOrFailedGlucoseSync()
+        )
     }
 
     private func publishLifecycle(_ phase: GoogleSyncLifecyclePhase, snapshot: SyncStatusSnapshot?) {
