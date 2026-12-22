@@ -289,6 +289,31 @@ final class UpdateSchedulesUseCaseTests: XCTestCase {
         )
     }
 
+    func test_scheduling_pastMidnight_passesAfterMealSlotOfPreviousDayThatHasAValue() async throws {
+        let skipped = try await skippedSlotsPastMidnight(logging: GlucoseMeasurement(
+            timestamp: Self.date(day: 16, hour: 23),
+            value: 6.1,
+            unit: .mmolL,
+            measurementType: .afterMeal2h,
+            mealSlot: .dinner
+        ))
+
+        XCTAssertTrue(skipped.contains(Self.afterDinnerSlot(day: 17, hour: 0, minute: 30)))
+    }
+
+    func test_scheduling_pastMidnight_whenMovedAfterMealReminderHasFired_passesPlannedTime() async throws {
+        // Dinner is at 22:30; a before-meal value at 21:00 moves the after-meal reminder to 23:00.
+        let skipped = try await skippedSlotsPastMidnight(logging: GlucoseMeasurement(
+            timestamp: Self.date(day: 16, hour: 21),
+            value: 5.4,
+            unit: .mmolL,
+            measurementType: .beforeMeal,
+            mealSlot: .dinner
+        ))
+
+        XCTAssertTrue(skipped.contains(Self.afterDinnerSlot(day: 17, hour: 0, minute: 30)))
+    }
+
     func test_scheduleFromCurrentSettings_whenSettingsLoadFails_doesNotLogAnalytics() async {
         let settings = UserSettings.default()
         let settingsRepository = FixedSettingsRepository(settings: settings)
@@ -323,8 +348,41 @@ final class UpdateSchedulesUseCaseTests: XCTestCase {
         )
     }
 
-    private static func date(day: Int, hour: Int) -> Date {
-        Calendar.current.date(from: DateComponents(year: 2026, month: 2, day: day, hour: hour, minute: 0)) ?? Date()
+    /// Slots the use case excludes when it schedules on 17 February at 00:00 after `measurement`.
+    private func skippedSlotsPastMidnight(logging measurement: GlucoseMeasurement) async throws -> [ScheduledReminder] {
+        let settings = UserSettings.default()
+        settings.dinnerHour = 22
+        settings.dinnerMinute = 30
+        let measurements = MockMeasurementsRepository()
+        try await measurements.insertGlucose(measurement)
+        let settingsRepository = FixedSettingsRepository(settings: settings)
+        let notificationsRepository = SpyNotificationsRepository()
+        let now = Self.date(day: 17, hour: 0)
+        let sut = UpdateSchedulesUseCase(
+            settingsRepository: settingsRepository,
+            notificationsRepository: notificationsRepository,
+            analyticsRepository: MockAnalyticsRepository(),
+            todayOverviewUseCase: GetTodayOverviewUseCase(
+                measurementsRepository: measurements,
+                settingsRepository: settingsRepository
+            ),
+            now: { now }
+        )
+
+        try await sut.scheduleFromCurrentSettings()
+
+        return notificationsRepository.skippedSlots
+    }
+
+    private static func afterDinnerSlot(day: Int, hour: Int, minute: Int) -> ScheduledReminder {
+        ScheduledReminder(
+            kind: .glucose(mealSlot: .dinner, measurementType: .afterMeal2h),
+            date: date(day: day, hour: hour, minute: minute)
+        )
+    }
+
+    private static func date(day: Int, hour: Int, minute: Int = 0) -> Date {
+        Calendar.current.date(from: DateComponents(year: 2026, month: 2, day: day, hour: hour, minute: minute)) ?? Date()
     }
 }
 

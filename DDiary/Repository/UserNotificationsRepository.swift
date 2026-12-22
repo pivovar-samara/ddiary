@@ -1055,7 +1055,7 @@ struct UserNotificationsRepository: NotificationsRepository, Sendable {
             let meals: [(slot: MealSlot, time: DateComponents)] = [
                 (.breakfast, breakfast), (.lunch, lunch), (.dinner, dinner),
             ]
-            reminders = upcomingSchedulingDays(from: baseNow, windowDays: schedulingWindowDays).flatMap { day in
+            reminders = glucoseSchedulingDays(from: baseNow, windowDays: schedulingWindowDays).flatMap { day in
                 var dayReminders: [GlucoseCycleReminder] = []
                 for meal in meals {
                     guard let mealDate = scheduleDate(on: day, hour: meal.time.hour ?? 0, minute: meal.time.minute ?? 0)
@@ -1081,7 +1081,7 @@ struct UserNotificationsRepository: NotificationsRepository, Sendable {
             }
         case let .cycle(configuration, numberOfDays):
             let windowDays = max(0, min(schedulingWindowDays, numberOfDays))
-            reminders = upcomingSchedulingDays(from: baseNow, windowDays: windowDays).flatMap { day in
+            reminders = glucoseSchedulingDays(from: baseNow, windowDays: windowDays).flatMap { day in
                 GlucoseCyclePlanner.reminders(on: day, configuration: configuration, calendar: calendar)
             }
         }
@@ -1107,6 +1107,17 @@ struct UserNotificationsRepository: NotificationsRepository, Sendable {
                 request: oneShotRequest(prefix: payload.prefix, at: reminder.date, content: content)
             )
         }
+    }
+
+    /// The scheduling window preceded by the previous day, whose late dinner can have its after-meal
+    /// reminder still ahead past midnight: a reschedule made in between must plan it again. The rest of
+    /// that day is in the past and is dropped with the other elapsed reminders.
+    private func glucoseSchedulingDays(from referenceDate: Date, windowDays: Int) -> [Date] {
+        let days = upcomingSchedulingDays(from: referenceDate, windowDays: windowDays)
+        guard let first = days.first, let previous = calendar.date(byAdding: .day, value: -1, to: first) else {
+            return days
+        }
+        return [previous] + days
     }
 
     private func oneShotRequest(
