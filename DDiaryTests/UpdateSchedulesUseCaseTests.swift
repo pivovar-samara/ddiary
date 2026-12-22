@@ -173,6 +173,122 @@ final class UpdateSchedulesUseCaseTests: XCTestCase {
             "rescheduleGlucose was called unexpectedly — it must not run in cycle mode")
     }
 
+    // MARK: - Foreground refresh
+
+    func test_refreshSchedulesIfDayChanged_whenCalendarDayChanged_reschedulesWithoutAuthorizationOrAnalytics() async {
+        let clock = TestClock(date: Self.date(day: 16, hour: 10))
+        let notificationsRepository = SpyNotificationsRepository()
+        let analyticsRepository = MockAnalyticsRepository()
+        let sut = makeSUT(
+            notificationsRepository: notificationsRepository,
+            analyticsRepository: analyticsRepository,
+            clock: clock
+        )
+        await sut.requestAuthorizationAndSchedule()
+        XCTAssertEqual(notificationsRepository.cancelAllExceptOneOffRequestsCount, 1)
+        XCTAssertEqual(notificationsRepository.requestAuthorizationCallCount, 1)
+
+        clock.date = Self.date(day: 17, hour: 8)
+        await sut.refreshSchedulesIfDayChanged()
+
+        XCTAssertEqual(notificationsRepository.cancelAllExceptOneOffRequestsCount, 2)
+        XCTAssertEqual(notificationsRepository.requestAuthorizationCallCount, 1, "Foreground must not prompt")
+        XCTAssertTrue(analyticsRepository.scheduleUpdated.isEmpty)
+        XCTAssertTrue(analyticsRepository.scheduleUpdateFailed.isEmpty)
+    }
+
+    func test_refreshSchedulesIfDayChanged_whenReturningTwiceOnTheSameDay_reschedulesOnlyOnce() async {
+        let clock = TestClock(date: Self.date(day: 16, hour: 10))
+        let notificationsRepository = SpyNotificationsRepository()
+        let sut = makeSUT(notificationsRepository: notificationsRepository, clock: clock)
+        await sut.requestAuthorizationAndSchedule()
+
+        clock.date = Self.date(day: 17, hour: 8)
+        await sut.refreshSchedulesIfDayChanged()
+        clock.date = Self.date(day: 17, hour: 20)
+        await sut.refreshSchedulesIfDayChanged()
+
+        XCTAssertEqual(notificationsRepository.cancelAllExceptOneOffRequestsCount, 2)
+    }
+
+    func test_refreshSchedulesIfDayChanged_whenSameDayAsLastScheduling_doesNothing() async {
+        let clock = TestClock(date: Self.date(day: 16, hour: 7))
+        let notificationsRepository = SpyNotificationsRepository()
+        let sut = makeSUT(notificationsRepository: notificationsRepository, clock: clock)
+        await sut.requestAuthorizationAndSchedule()
+
+        clock.date = Self.date(day: 16, hour: 23)
+        await sut.refreshSchedulesIfDayChanged()
+
+        XCTAssertEqual(notificationsRepository.cancelAllExceptOneOffRequestsCount, 1)
+    }
+
+    func test_refreshSchedulesIfDayChanged_whenNeverScheduled_doesNothing() async {
+        let notificationsRepository = SpyNotificationsRepository()
+        let sut = makeSUT(
+            notificationsRepository: notificationsRepository,
+            clock: TestClock(date: Self.date(day: 16, hour: 10))
+        )
+
+        await sut.refreshSchedulesIfDayChanged()
+
+        XCTAssertEqual(notificationsRepository.cancelAllExceptOneOffRequestsCount, 0)
+        XCTAssertEqual(notificationsRepository.requestAuthorizationCallCount, 0)
+    }
+
+    func test_refreshSchedulesIfDayChanged_whenAuthorizationDenied_doesNothing() async {
+        let clock = TestClock(date: Self.date(day: 16, hour: 10))
+        let notificationsRepository = SpyNotificationsRepository()
+        notificationsRepository.requestAuthorizationResult = false
+        let sut = makeSUT(notificationsRepository: notificationsRepository, clock: clock)
+        await sut.requestAuthorizationAndSchedule()
+
+        clock.date = Self.date(day: 17, hour: 8)
+        await sut.refreshSchedulesIfDayChanged()
+
+        XCTAssertEqual(notificationsRepository.cancelAllExceptOneOffRequestsCount, 0)
+    }
+
+    func test_refreshSchedulesIfDayChanged_afterSettingsSaveOnNewDay_isNotRepeated() async throws {
+        let clock = TestClock(date: Self.date(day: 16, hour: 10))
+        let notificationsRepository = SpyNotificationsRepository()
+        let sut = makeSUT(notificationsRepository: notificationsRepository, clock: clock)
+        await sut.requestAuthorizationAndSchedule()
+
+        clock.date = Self.date(day: 17, hour: 8)
+        try await sut.scheduleFromCurrentSettings()
+        await sut.refreshSchedulesIfDayChanged()
+
+        XCTAssertEqual(notificationsRepository.cancelAllExceptOneOffRequestsCount, 2)
+    }
+
+    // MARK: - Completed slots
+
+    func test_scheduling_passesSlotsThatAlreadyHaveAValueToTheRepository() async throws {
+        let clock = TestClock(date: Self.date(day: 16, hour: 10))
+        let measurements = MockMeasurementsRepository()
+        try await measurements.insertBP(BPMeasurement(timestamp: Self.date(day: 16, hour: 9), systolic: 120, diastolic: 80, pulse: 60))
+        let settingsRepository = FixedSettingsRepository(settings: UserSettings.default())
+        let notificationsRepository = SpyNotificationsRepository()
+        let sut = UpdateSchedulesUseCase(
+            settingsRepository: settingsRepository,
+            notificationsRepository: notificationsRepository,
+            analyticsRepository: MockAnalyticsRepository(),
+            todayOverviewUseCase: GetTodayOverviewUseCase(
+                measurementsRepository: measurements,
+                settingsRepository: settingsRepository
+            ),
+            now: { clock.date }
+        )
+
+        try await sut.scheduleFromCurrentSettings()
+
+        XCTAssertEqual(
+            notificationsRepository.skippedSlots,
+            [ScheduledReminder(kind: .bloodPressure, date: Self.date(day: 16, hour: 9))]
+        )
+    }
+
     func test_scheduleFromCurrentSettings_whenSettingsLoadFails_doesNotLogAnalytics() async {
         let settings = UserSettings.default()
         let settingsRepository = FixedSettingsRepository(settings: settings)
@@ -190,6 +306,34 @@ final class UpdateSchedulesUseCaseTests: XCTestCase {
         XCTAssertEqual(notificationsRepository.cancelAllExceptOneOffRequestsCount, 0)
         XCTAssertTrue(analyticsRepository.scheduleUpdated.isEmpty)
         XCTAssertEqual(analyticsRepository.scheduleUpdateFailed.count, 2)
+    }
+
+    // MARK: - Helpers
+
+    private func makeSUT(
+        notificationsRepository: SpyNotificationsRepository,
+        analyticsRepository: MockAnalyticsRepository = MockAnalyticsRepository(),
+        clock: TestClock
+    ) -> UpdateSchedulesUseCase {
+        UpdateSchedulesUseCase(
+            settingsRepository: FixedSettingsRepository(settings: UserSettings.default()),
+            notificationsRepository: notificationsRepository,
+            analyticsRepository: analyticsRepository,
+            now: { clock.date }
+        )
+    }
+
+    private static func date(day: Int, hour: Int) -> Date {
+        Calendar.current.date(from: DateComponents(year: 2026, month: 2, day: day, hour: hour, minute: 0)) ?? Date()
+    }
+}
+
+@MainActor
+private final class TestClock {
+    var date: Date
+
+    init(date: Date) {
+        self.date = date
     }
 }
 
@@ -240,6 +384,21 @@ private final class SpyNotificationsRepository: NotificationsRepository {
     private(set) var glucoseCycleConfiguration: GlucoseCycleConfiguration?
     private(set) var glucoseCycleStartDate: Date?
     private(set) var glucoseCycleNumberOfDays: Int?
+    private(set) var skippedSlots: [ScheduledReminder] = []
+
+    func rescheduleReminders(
+        bloodPressure: BloodPressureSchedule?,
+        glucose: GlucoseSchedule?,
+        skipping completedSlots: [ScheduledReminder]
+    ) async throws {
+        skippedSlots = completedSlots
+        if let bloodPressure {
+            try await rescheduleBloodPressure(times: bloodPressure.times, activeWeekdays: bloodPressure.activeWeekdays)
+        }
+        if let glucose {
+            try await rescheduleGlucose(glucose, startingAt: Date())
+        }
+    }
 
     func requestAuthorization() async throws -> Bool {
         requestAuthorizationCallCount += 1

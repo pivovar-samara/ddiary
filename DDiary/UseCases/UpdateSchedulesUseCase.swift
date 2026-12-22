@@ -16,21 +16,35 @@ public final class UpdateSchedulesUseCase: SchedulesUpdating {
     private let settingsRepository: any SettingsRepository
     private let notificationsRepository: any NotificationsRepository
     private let analyticsRepository: any AnalyticsRepository
+    /// Tells which of today's slots already have a value, so a reschedule does not bring their reminders back.
+    private let todayOverviewUseCase: GetTodayOverviewUseCase?
+    private let now: () -> Date
+    private let calendar: Calendar
     private let logger = Logger(
         subsystem: Bundle.main.bundleIdentifier ?? "DDiary",
         category: "UpdateSchedulesUseCase"
     )
     // Read once at init — ProcessInfo is immutable after process launch.
     private let isUITesting: Bool
+    /// Start of the calendar day of the last successful scheduling run; `nil` until the schedule
+    /// was built in this process.
+    private var lastScheduledDay: Date?
+    private var isRefreshing = false
 
     public init(
         settingsRepository: any SettingsRepository,
         notificationsRepository: any NotificationsRepository,
-        analyticsRepository: any AnalyticsRepository
+        analyticsRepository: any AnalyticsRepository,
+        todayOverviewUseCase: GetTodayOverviewUseCase? = nil,
+        now: @escaping () -> Date = { Date() },
+        calendar: Calendar = .current
     ) {
         self.settingsRepository = settingsRepository
         self.notificationsRepository = notificationsRepository
         self.analyticsRepository = analyticsRepository
+        self.todayOverviewUseCase = todayOverviewUseCase
+        self.now = now
+        self.calendar = calendar
         self.isUITesting = ProcessInfo.processInfo.arguments.contains("UITESTING")
             || ProcessInfo.processInfo.environment["UITESTING"] == "1"
     }
@@ -43,9 +57,29 @@ public final class UpdateSchedulesUseCase: SchedulesUpdating {
             let granted = try await notificationsRepository.requestAuthorization()
             guard granted else { return }
             let settings = try await settingsRepository.getOrCreate()
-            try await notificationsRepository.scheduleAllNotifications(settings: settings)
+            try await scheduleAll(settings: settings)
         } catch {
             log(error, operation: "requestAuthorizationAndSchedule", policy: .suppressed)
+        }
+    }
+
+    /// Extends the schedule when the app returns to the foreground on a later calendar day than the
+    /// last scheduling run: the system keeps only the nearest reminders, so the horizon has to move
+    /// forward while the app stays in memory. Does nothing otherwise, and never asks for authorization
+    /// or logs schedule analytics.
+    public func refreshSchedulesIfDayChanged() async {
+        guard !isUITesting, !isRefreshing else { return }
+        // Not scheduled in this process yet: the launch path (permission request included) owns that.
+        guard let lastScheduledDay else { return }
+        guard !calendar.isDate(lastScheduledDay, inSameDayAs: now()) else { return }
+
+        isRefreshing = true
+        defer { isRefreshing = false }
+        do {
+            let settings = try await settingsRepository.getOrCreate()
+            try await scheduleAll(settings: settings)
+        } catch {
+            log(error, operation: "refreshSchedulesIfDayChanged", policy: .suppressed)
         }
     }
 
@@ -55,7 +89,7 @@ public final class UpdateSchedulesUseCase: SchedulesUpdating {
         do {
             let settings = try await settingsRepository.getOrCreate()
             try await ensureCycleAnchorIfNeeded(settings: settings)
-            try await notificationsRepository.scheduleAllNotifications(settings: settings)
+            try await scheduleAll(settings: settings)
             await analyticsRepository.logScheduleUpdated(kind: .bloodPressure)
             await analyticsRepository.logScheduleUpdated(kind: .glucose)
         } catch {
@@ -64,6 +98,33 @@ public final class UpdateSchedulesUseCase: SchedulesUpdating {
             await analyticsRepository.logScheduleUpdateFailed(kind: .glucose, reason: reason)
             throw error
         }
+    }
+
+    private func scheduleAll(settings: UserSettings) async throws {
+        let scheduledAt = now()
+        let completed = await completedSlots(at: scheduledAt)
+        try await notificationsRepository.scheduleAllNotifications(settings: settings, skipping: completed)
+        lastScheduledDay = calendar.startOfDay(for: scheduledAt)
+    }
+
+    /// Today's slots that already have a value, including the planned time of moved after-meal slots.
+    private func completedSlots(at date: Date) async -> [ScheduledReminder] {
+        guard let todayOverviewUseCase else { return [] }
+        let overview = await todayOverviewUseCase.compute(today: date)
+        // A fallback overview carries no completion data.
+        guard !overview.isFallback else { return [] }
+
+        var slots = overview.bpSlots
+            .filter(\.completed)
+            .map { ScheduledReminder(kind: .bloodPressure, date: $0.date) }
+        for slot in overview.glucoseSlots where slot.completed {
+            let kind = ScheduledReminder.Kind.glucose(mealSlot: slot.mealSlot, measurementType: slot.measurementType)
+            slots.append(ScheduledReminder(kind: kind, date: slot.date))
+            if slot.plannedDate != slot.date {
+                slots.append(ScheduledReminder(kind: kind, date: slot.plannedDate))
+            }
+        }
+        return slots
     }
 
     private func ensureCycleAnchorIfNeeded(settings: UserSettings) async throws {

@@ -411,6 +411,53 @@ struct UserNotificationsRepository: NotificationsRepository, Sendable {
         )
     }
 
+    /// Plans BP and glucose together against the one system limit of pending requests.
+    ///
+    /// Every reminder inside the horizon (at most `schedulingWindowDays` days) is a candidate; the
+    /// candidates are ordered by fire time and the nearest ones that fit the remaining capacity are
+    /// scheduled. So both kinds reach about the same day, and when only one kind is enabled (or BP is
+    /// active on a few weekdays) the unused places go to the other kind or to later days.
+    func rescheduleReminders(
+        bloodPressure: BloodPressureSchedule?,
+        glucose: GlucoseSchedule?,
+        skipping completedSlots: [ScheduledReminder]
+    ) async throws {
+        await removeAll(
+            withPrefixes: [IDs.bpPrefix, IDs.glucoseBeforePrefix, IDs.glucoseAfterPrefix, IDs.glucoseBedtimePrefix],
+            preservingOneOff: true
+        )
+        // Taken after the removal: what is still pending (snoozed, shifted, foreign) keeps its place.
+        let pendingIDs = Set(await center.pendingRequestIdentifiers())
+        let capacity = max(0, Self.maxPendingNotificationRequests - pendingIDs.count)
+        guard capacity > 0 else { return }
+
+        let baseNow = now()
+        var candidates: [ReminderCandidate] = []
+        if let bloodPressure {
+            candidates += bloodPressureCandidates(schedule: bloodPressure, after: baseNow)
+        }
+        if let glucose {
+            candidates += glucoseCandidates(schedule: glucose, after: baseNow, pendingIDs: pendingIDs)
+        }
+
+        let completedIDs = Set(completedSlots.map(plannedIdentifier(for:)))
+        var seenIDs: Set<String> = []
+        let selected = candidates
+            .filter { !completedIDs.contains($0.request.identifier) }
+            .sorted { lhs, rhs in
+                lhs.fireDate == rhs.fireDate
+                    ? lhs.request.identifier < rhs.request.identifier
+                    : lhs.fireDate < rhs.fireDate
+            }
+            // Two reminders with one identifier collapse into one request, so count them once.
+            .filter { seenIDs.insert($0.request.identifier).inserted }
+            .prefix(capacity)
+
+        for candidate in selected {
+            _ = await center.addOrReplace(request: candidate.request)
+        }
+    }
+
     func cancelAll() async {
         center.removeAllPendingNotificationRequests()
         center.removeAllDeliveredNotifications()
@@ -959,6 +1006,130 @@ struct UserNotificationsRepository: NotificationsRepository, Sendable {
             "mealSlot": mealSlot.rawValue,
             "measurementType": measurementType.rawValue,
         ]
+    }
+
+    // MARK: - Joint scheduling helpers
+
+    private struct ReminderCandidate {
+        let fireDate: Date
+        let request: UNNotificationRequest
+    }
+
+    private func bloodPressureCandidates(schedule: BloodPressureSchedule, after baseNow: Date) -> [ReminderCandidate] {
+        let weekdays = Set(schedule.activeWeekdays.filter { (1...7).contains($0) })
+        let times = Set(schedule.times)
+        guard !weekdays.isEmpty, !times.isEmpty else { return [] }
+
+        var candidates: [ReminderCandidate] = []
+        for day in upcomingSchedulingDays(from: baseNow, windowDays: schedulingWindowDays) {
+            guard weekdays.contains(calendar.component(.weekday, from: day)) else { continue }
+            for minutes in times {
+                let hm = minutesToHourMinute(minutes)
+                guard let fireDate = scheduleDate(on: day, hour: hm.hour, minute: hm.minute), fireDate > baseNow else {
+                    continue
+                }
+                let content = makeContent(
+                    title: L10n.notificationBPTitle,
+                    body: L10n.notificationBPBody,
+                    categoryIdentifier: IDs.bpCategory
+                )
+                candidates.append(
+                    ReminderCandidate(
+                        fireDate: fireDate,
+                        request: oneShotRequest(prefix: IDs.bpPrefix, at: fireDate, content: content)
+                    )
+                )
+            }
+        }
+        return candidates
+    }
+
+    private func glucoseCandidates(
+        schedule: GlucoseSchedule,
+        after baseNow: Date,
+        pendingIDs: Set<String>
+    ) -> [ReminderCandidate] {
+        let reminders: [GlucoseCycleReminder]
+        switch schedule {
+        case let .daily(breakfast, lunch, dinner, enableBeforeMeal, enableAfterMeal2h, bedtimeTime):
+            let meals: [(slot: MealSlot, time: DateComponents)] = [
+                (.breakfast, breakfast), (.lunch, lunch), (.dinner, dinner),
+            ]
+            reminders = upcomingSchedulingDays(from: baseNow, windowDays: schedulingWindowDays).flatMap { day in
+                var dayReminders: [GlucoseCycleReminder] = []
+                for meal in meals {
+                    guard let mealDate = scheduleDate(on: day, hour: meal.time.hour ?? 0, minute: meal.time.minute ?? 0)
+                    else { continue }
+                    if enableBeforeMeal {
+                        dayReminders.append(
+                            GlucoseCycleReminder(mealSlot: meal.slot, measurementType: .beforeMeal, date: mealDate)
+                        )
+                    }
+                    if enableAfterMeal2h, let afterDate = calendar.date(byAdding: .hour, value: 2, to: mealDate) {
+                        dayReminders.append(
+                            GlucoseCycleReminder(mealSlot: meal.slot, measurementType: .afterMeal2h, date: afterDate)
+                        )
+                    }
+                }
+                if let bedtimeTime,
+                   let bedtimeDate = scheduleDate(on: day, hour: bedtimeTime.hour ?? 0, minute: bedtimeTime.minute ?? 0) {
+                    dayReminders.append(
+                        GlucoseCycleReminder(mealSlot: .none, measurementType: .bedtime, date: bedtimeDate)
+                    )
+                }
+                return dayReminders
+            }
+        case let .cycle(configuration, numberOfDays):
+            let windowDays = max(0, min(schedulingWindowDays, numberOfDays))
+            reminders = upcomingSchedulingDays(from: baseNow, windowDays: windowDays).flatMap { day in
+                GlucoseCyclePlanner.reminders(on: day, configuration: configuration, calendar: calendar)
+            }
+        }
+
+        return reminders.compactMap { reminder in
+            guard reminder.date > baseNow else { return nil }
+            let payload = cycleNotificationPayload(for: reminder)
+            // A user-shifted after-meal one-off already stands in for this meal's reminder that day;
+            // planning the original time too would ring twice for one slot.
+            if reminder.measurementType == .afterMeal2h, payload.mealSlot != .none {
+                let shiftedDayPrefix = "\(IDs.glucoseAfterPrefix)shifted.\(payload.mealSlot.rawValue)"
+                    + ".\(slotToken(at: reminder.date, calendar: calendar).prefix(9))"
+                if pendingIDs.contains(where: { $0.hasPrefix(shiftedDayPrefix) }) { return nil }
+            }
+            let content = makeContent(
+                title: payload.title,
+                body: payload.body,
+                categoryIdentifier: payload.categoryIdentifier,
+                userInfo: quickEntryUserInfo(mealSlot: payload.mealSlot, measurementType: payload.measurementType)
+            )
+            return ReminderCandidate(
+                fireDate: reminder.date,
+                request: oneShotRequest(prefix: payload.prefix, at: reminder.date, content: content)
+            )
+        }
+    }
+
+    private func oneShotRequest(
+        prefix: String,
+        at fireDate: Date,
+        content: UNNotificationContent
+    ) -> UNNotificationRequest {
+        let components = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: fireDate)
+        return UNNotificationRequest(
+            identifier: cycleIdentifier(prefix: prefix, at: fireDate, calendar: calendar),
+            content: content,
+            trigger: UNCalendarNotificationTrigger(dateMatching: components, repeats: false)
+        )
+    }
+
+    /// Identifier of the planned request for `slot`; the same one `cancelPlanned…Notification` removes.
+    private func plannedIdentifier(for slot: ScheduledReminder) -> String {
+        switch slot.kind {
+        case .bloodPressure:
+            cycleIdentifier(prefix: IDs.bpPrefix, at: slot.date, calendar: calendar)
+        case .glucose(_, let measurementType):
+            cycleIdentifier(prefix: glucosePrefix(for: measurementType), at: slot.date, calendar: calendar)
+        }
     }
 
     private func minutesToHourMinute(_ minutes: Int) -> (hour: Int, minute: Int) {

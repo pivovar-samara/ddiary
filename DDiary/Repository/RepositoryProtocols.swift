@@ -105,6 +105,32 @@ public struct ScheduledReminder: Sendable, Equatable {
     }
 }
 
+/// Blood pressure reminder schedule, as a value type so it can cross actors.
+public struct BloodPressureSchedule: Sendable, Equatable {
+    public let times: [Int]
+    public let activeWeekdays: Set<Int>
+
+    public init(times: [Int], activeWeekdays: Set<Int>) {
+        self.times = times
+        self.activeWeekdays = activeWeekdays
+    }
+}
+
+/// Glucose reminder schedule, as a value type so it can cross actors.
+public enum GlucoseSchedule: Sendable, Equatable {
+    /// Fixed daily slots. `bedtimeTime == nil` disables the bedtime reminder.
+    case daily(
+        breakfast: DateComponents,
+        lunch: DateComponents,
+        dinner: DateComponents,
+        enableBeforeMeal: Bool,
+        enableAfterMeal2h: Bool,
+        bedtimeTime: DateComponents?
+    )
+    /// The 4-day cycle, planned for at most `numberOfDays` days from now.
+    case cycle(configuration: GlucoseCycleConfiguration, numberOfDays: Int)
+}
+
 /// Sendable infrastructure repository for scheduling and managing local notifications.
 /// Operates purely on value types/DTOs and does not depend on SwiftData models.
 public protocol NotificationsRepository: Sendable {
@@ -161,6 +187,18 @@ public protocol NotificationsRepository: Sendable {
         configuration: GlucoseCycleConfiguration,
         startDate: Date,
         numberOfDays: Int
+    ) async throws
+
+    // MARK: Joint scheduling
+
+    /// Replaces all planned BP and glucose reminders (snoozed and shifted one-offs are kept) and shares
+    /// the system's pending-request limit between the two kinds: the nearest reminders of both kinds
+    /// are scheduled, so neither one crowds the other out. `nil` leaves that kind unscheduled.
+    /// - Parameter completedSlots: slots that already have a value; no reminder is planned for them.
+    func rescheduleReminders(
+        bloodPressure: BloodPressureSchedule?,
+        glucose: GlucoseSchedule?,
+        skipping completedSlots: [ScheduledReminder]
     ) async throws
 
     // MARK: One-off helpers for actions (snooze/cancel by id)
@@ -231,6 +269,45 @@ public extension NotificationsRepository {
     func setBadgeCount(_ count: Int) async {}
 
     func removeDeliveredNotifications(notMatching _: [ScheduledReminder]) async {}
+
+    /// Default: schedules the two kinds independently, one after another. Implementations that own the
+    /// pending-request limit (e.g. `UserNotificationsRepository`) override this to share it.
+    func rescheduleReminders(
+        bloodPressure: BloodPressureSchedule?,
+        glucose: GlucoseSchedule?,
+        skipping _: [ScheduledReminder]
+    ) async throws {
+        if let bloodPressure {
+            try await rescheduleBloodPressure(
+                times: bloodPressure.times,
+                activeWeekdays: bloodPressure.activeWeekdays
+            )
+        }
+        if let glucose {
+            try await rescheduleGlucose(glucose, startingAt: Date())
+        }
+    }
+
+    /// Reschedules glucose reminders using whichever granular API matches `schedule`.
+    func rescheduleGlucose(_ schedule: GlucoseSchedule, startingAt startDate: Date) async throws {
+        switch schedule {
+        case let .daily(breakfast, lunch, dinner, enableBeforeMeal, enableAfterMeal2h, bedtimeTime):
+            try await rescheduleGlucose(
+                breakfast: breakfast,
+                lunch: lunch,
+                dinner: dinner,
+                enableBeforeMeal: enableBeforeMeal,
+                enableAfterMeal2h: enableAfterMeal2h,
+                bedtimeTime: bedtimeTime
+            )
+        case let .cycle(configuration, numberOfDays):
+            try await rescheduleGlucoseCycle(
+                configuration: configuration,
+                startDate: startDate,
+                numberOfDays: numberOfDays
+            )
+        }
+    }
 }
 
 // MARK: - Convenience APIs from UserSettings (MainActor-only)
@@ -240,15 +317,23 @@ public extension NotificationsRepository {
     /// Extracts only value data from `UserSettings` on the main actor and forwards
     /// to the granular scheduling API to avoid sending `@Model` instances across actors.
     func scheduleBPNotifications(settings: UserSettings) async throws {
-        try await rescheduleBloodPressure(
-            times: settings.bpTimes,
-            activeWeekdays: settings.bpActiveWeekdays
-        )
+        let schedule = bloodPressureSchedule(from: settings)
+        try await rescheduleBloodPressure(times: schedule.times, activeWeekdays: schedule.activeWeekdays)
     }
 
     /// Convenience: Reschedule all Glucose notifications using the provided settings model.
     /// Uses meal times and feature toggles from `UserSettings`.
     func scheduleGlucoseNotifications(settings: UserSettings) async throws {
+        try await rescheduleGlucose(glucoseSchedule(from: settings), startingAt: Date())
+    }
+
+    /// Blood pressure schedule described by `settings`.
+    func bloodPressureSchedule(from settings: UserSettings) -> BloodPressureSchedule {
+        BloodPressureSchedule(times: settings.bpTimes, activeWeekdays: settings.bpActiveWeekdays)
+    }
+
+    /// Glucose schedule described by `settings`: the 4-day cycle (28 days ahead) or the daily slots.
+    func glucoseSchedule(from settings: UserSettings) -> GlucoseSchedule {
         let breakfast = DateComponents(hour: settings.breakfastHour, minute: settings.breakfastMinute)
         let lunch = DateComponents(hour: settings.lunchHour, minute: settings.lunchMinute)
         let dinner = DateComponents(hour: settings.dinnerHour, minute: settings.dinnerMinute)
@@ -265,23 +350,17 @@ public extension NotificationsRepository {
                 bedtime: bedtime,
                 overrides: settings.cycleOverrides
             )
-            try await rescheduleGlucoseCycle(
-                configuration: configuration,
-                startDate: Date(),
-                numberOfDays: 28
-            )
-        } else {
-            // Use the user-configured bedtime time when the slot is enabled.
-            let bedtimeTime: DateComponents? = settings.bedtimeSlotEnabled ? bedtime : nil
-            try await rescheduleGlucose(
-                breakfast: breakfast,
-                lunch: lunch,
-                dinner: dinner,
-                enableBeforeMeal: settings.enableBeforeMeal,
-                enableAfterMeal2h: settings.enableAfterMeal2h,
-                bedtimeTime: bedtimeTime
-            )
+            return .cycle(configuration: configuration, numberOfDays: 28)
         }
+        // Use the user-configured bedtime time when the slot is enabled.
+        return .daily(
+            breakfast: breakfast,
+            lunch: lunch,
+            dinner: dinner,
+            enableBeforeMeal: settings.enableBeforeMeal,
+            enableAfterMeal2h: settings.enableAfterMeal2h,
+            bedtimeTime: settings.bedtimeSlotEnabled ? bedtime : nil
+        )
     }
 
     /// Convenience: Cancel all pending notifications (BP and Glucose).
@@ -341,11 +420,19 @@ public extension NotificationsRepository {
 
     /// Convenience: Cancel everything and schedule both BP and Glucose from settings.
     /// Preserves pending user-triggered one-offs (snooze/shifted) across the reschedule.
+    /// BP and glucose share the pending-request limit: the nearest reminders of both kinds are kept.
+    /// Slots in `completedSlots` already have a value and get no reminder.
     /// Call this after saving settings or after first authorization is granted.
-    func scheduleAllNotifications(settings: UserSettings) async throws {
+    func scheduleAllNotifications(
+        settings: UserSettings,
+        skipping completedSlots: [ScheduledReminder] = []
+    ) async throws {
         await cancelAllExceptOneOffRequests()
-        try await scheduleBPNotifications(settings: settings)
-        try await scheduleGlucoseNotifications(settings: settings)
+        try await rescheduleReminders(
+            bloodPressure: bloodPressureSchedule(from: settings),
+            glucose: glucoseSchedule(from: settings),
+            skipping: completedSlots
+        )
     }
 
     /// Schedules a debug-only BP notification that matches production category/content.
