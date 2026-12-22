@@ -769,6 +769,8 @@ private final class CountingMeasurementsRepository: MeasurementsRepository {
             .filter { $0.googleSyncStatus == .pending || $0.googleSyncStatus == .failed }
             .sorted { $0.timestamp < $1.timestamp }
     }
+
+    func resetSyncedMeasurementsToPending() async throws {}
 }
 
 @MainActor

@@ -48,6 +48,7 @@ final class LogBPMeasurementUseCaseTests: XCTestCase {
             func glucoseMeasurement(id: UUID) async throws -> GlucoseMeasurement? { try await base.glucoseMeasurement(id: id) }
             func glucoseMeasurements(from: Date, to: Date) async throws -> [GlucoseMeasurement] { try await base.glucoseMeasurements(from: from, to: to) }
             func pendingOrFailedGlucoseSync() async throws -> [GlucoseMeasurement] { try await base.pendingOrFailedGlucoseSync() }
+            func resetSyncedMeasurementsToPending() async throws { try await base.resetSyncedMeasurementsToPending() }
         }
         let repo = ThrowingInsertBPRepo()
         let analytics = MockAnalyticsRepository()

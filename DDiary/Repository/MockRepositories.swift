@@ -56,6 +56,16 @@ final class MockMeasurementsRepository: MeasurementsRepository {
     func pendingOrFailedGlucoseSync() async throws -> [GlucoseMeasurement] {
         glucose.values.filter { $0.googleSyncStatus == .pending || $0.googleSyncStatus == .failed }.sorted { $0.timestamp < $1.timestamp }
     }
+
+    // MARK: Google sync
+    func resetSyncedMeasurementsToPending() async throws {
+        for measurement in bp.values where measurement.googleSyncStatus == .success {
+            measurement.googleSyncStatus = .pending
+        }
+        for measurement in glucose.values where measurement.googleSyncStatus == .success {
+            measurement.googleSyncStatus = .pending
+        }
+    }
 }
 
 // MARK: - Mock Settings Repository

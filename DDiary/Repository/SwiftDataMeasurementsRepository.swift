@@ -100,6 +100,27 @@ final class SwiftDataMeasurementsRepository: MeasurementsRepository {
         }
     }
 
+    // MARK: - Google sync
+    func resetSyncedMeasurementsToPending() async throws {
+        let bp = try context.fetch(FetchDescriptor<BPMeasurement>())
+            .filter { $0.googleSyncStatus == .success }
+        let glucose = try context.fetch(FetchDescriptor<GlucoseMeasurement>())
+            .filter { $0.googleSyncStatus == .success }
+        guard !bp.isEmpty || !glucose.isEmpty else { return }
+
+        bp.forEach { $0.googleSyncStatus = .pending }
+        glucose.forEach { $0.googleSyncStatus = .pending }
+        do {
+            try context.save()
+        } catch {
+            // The context is shared: a later unrelated save must not persist a reset reported as failed.
+            bp.forEach { $0.googleSyncStatus = .success }
+            glucose.forEach { $0.googleSyncStatus = .success }
+            throw error
+        }
+        notifyMeasurementsDidChange()
+    }
+
     private func notifyMeasurementsDidChange() {
         NotificationCenter.default.post(name: .measurementsDidChange, object: nil)
     }

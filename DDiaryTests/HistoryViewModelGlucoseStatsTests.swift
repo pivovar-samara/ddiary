@@ -157,4 +157,5 @@ final class InMemoryMeasurementsRepository: MeasurementsRepository {
     func glucoseMeasurement(id: UUID) async throws -> GlucoseMeasurement? { gl.first { $0.id == id } }
     func glucoseMeasurements(from: Date, to: Date) async throws -> [GlucoseMeasurement] { gl }
     func pendingOrFailedGlucoseSync() async throws -> [GlucoseMeasurement] { [] }
+    func resetSyncedMeasurementsToPending() async throws {}
 }

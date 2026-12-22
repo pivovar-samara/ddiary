@@ -5,6 +5,7 @@
 //  Created by Ilia Khokhlov on 10.12.25.
 //
 
+import SwiftData
 import XCTest
 @testable import DDiary
 
@@ -40,6 +41,62 @@ final class SyncWithGoogleUseCaseTests: XCTestCase {
         XCTAssertEqual(analytics.googleSyncFinished.count, 1)
         XCTAssertEqual(analytics.googleSyncFinished.first?.successCount, 2)
         XCTAssertEqual(analytics.googleSyncFinished.first?.failureCount, 0)
+    }
+
+    func test_reconnectToAnotherSpreadsheet_uploadsWholeHistory() async throws {
+        let container = try ModelContainer(
+            for: Schema(versionedSchema: DDiarySchemaV1.self),
+            configurations: [ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none)]
+        )
+        // One context for every repository, as in `AppContainer`.
+        let context = ModelContext(container)
+        let measurements = SwiftDataMeasurementsRepository(modelContext: context)
+        let google = SwiftDataGoogleIntegrationRepository(modelContext: context, tokenStorage: InMemoryTokenStorage())
+        let analytics = MockAnalyticsRepository()
+        let client = SpreadsheetRecordingGoogleSheetsClient()
+        let sut = SyncWithGoogleUseCase(
+            googleIntegrationRepository: google,
+            measurementsRepository: measurements,
+            analyticsRepository: analytics,
+            googleSheetsClient: client
+        )
+        let settings = SettingsViewModel(
+            settingsRepository: SwiftDataSettingsRepository(modelContext: context),
+            googleIntegrationRepository: google,
+            exportCSVUseCase: ExportCSVUseCase(measurementsRepository: measurements),
+            measurementsRepository: measurements,
+            googleSheetsClient: client,
+            analyticsRepository: analytics,
+            schedulesUpdater: NoopSchedulesUpdater(),
+            googleSignIn: {
+                GoogleOAuthTokens(accessToken: "access", refreshToken: "token", idToken: nil, expiresIn: 3600)
+            }
+        )
+        for systolic in [120, 130] {
+            try await measurements.insertBP(BPMeasurement(systolic: systolic, diastolic: 80, pulse: 70))
+        }
+        try await measurements.insertGlucose(
+            GlucoseMeasurement(value: 5.6, unit: .mmolL, measurementType: .beforeMeal, mealSlot: .breakfast)
+        )
+
+        client.createdSpreadsheetId = "sheet-a"
+        await settings.connectGoogleAndSync { await sut.syncPendingMeasurements() }
+        XCTAssertEqual(client.rowCount(in: "sheet-a"), 3)
+
+        await settings.disconnectGoogle()
+        client.createdSpreadsheetId = "sheet-b"
+        let connected = await settings.connectGoogle()
+        XCTAssertTrue(connected)
+        XCTAssertEqual(settings.pendingCount, 3)
+
+        await sut.syncPendingMeasurements()
+
+        XCTAssertEqual(client.rowCount(in: "sheet-b"), 3)
+        XCTAssertEqual(client.rowCount(in: "sheet-a"), 3)
+        let unsentBP = try await measurements.pendingOrFailedBPSync()
+        let unsentGlucose = try await measurements.pendingOrFailedGlucoseSync()
+        XCTAssertTrue(unsentBP.isEmpty)
+        XCTAssertTrue(unsentGlucose.isEmpty)
     }
 
     func test_errorPath_integrationDisabled_noCrash_noChanges() async throws {
@@ -231,6 +288,34 @@ final class SyncWithGoogleUseCaseTests: XCTestCase {
         XCTAssertEqual(progressSnapshots.last?.failed, 2)
         XCTAssertEqual(finishedSnapshot?.pending, 0)
         XCTAssertEqual(finishedSnapshot?.failed, 2)
+    }
+}
+
+@MainActor
+private final class NoopSchedulesUpdater: SchedulesUpdating {
+    func scheduleFromCurrentSettings() async throws {}
+}
+
+/// Creates spreadsheets with a chosen id and counts the rows sent to each.
+@MainActor
+private final class SpreadsheetRecordingGoogleSheetsClient: GoogleSheetsClient {
+    var createdSpreadsheetId = ""
+    private var targets: [String] = []
+
+    func rowCount(in spreadsheetId: String) -> Int {
+        targets.filter { $0 == spreadsheetId }.count
+    }
+
+    func appendBloodPressureRow(_ row: GoogleSheetsBPRow, credentials: GoogleSheetsCredentials) async throws {
+        targets.append(credentials.spreadsheetId)
+    }
+
+    func appendGlucoseRow(_ row: GoogleSheetsGlucoseRow, credentials: GoogleSheetsCredentials) async throws {
+        targets.append(credentials.spreadsheetId)
+    }
+
+    func createSpreadsheetAndSetup(refreshToken: String, title: String) async throws -> String {
+        createdSpreadsheetId
     }
 }
 

@@ -478,19 +478,16 @@ final class SettingsViewModel {
 
             let tokens = try await googleSignIn()
 
-            integration.isEnabled = true
-            integration.googleUserId = GoogleIDToken.userIdentifier(from: tokens.idToken)
-
             // Create spreadsheet if missing
+            var assignedSpreadsheetId: String?
             if integration.spreadsheetId == nil {
                 let title = L10n.settingsGoogleSpreadsheetTitle
                 do {
-                    let id = try await resolveSpreadsheetId(
+                    assignedSpreadsheetId = try await resolveSpreadsheetId(
                         refreshToken: tokens.refreshToken,
                         title: title,
                         knownTitles: L10n.settingsGoogleSpreadsheetKnownTitles
                     )
-                    integration.spreadsheetId = id
                 } catch {
                     // Surface error but keep tokens saved; user can retry later
                     handleError(
@@ -500,6 +497,16 @@ final class SettingsViewModel {
                     )
                 }
             }
+
+            // A newly assigned spreadsheet has to receive the whole history. The reset comes before any
+            // change to `integration`: both live in one context, so the save made by the reset would
+            // otherwise persist the connection even when the reset itself fails.
+            if let assignedSpreadsheetId {
+                try await measurementsRepository.resetSyncedMeasurementsToPending()
+                integration.spreadsheetId = assignedSpreadsheetId
+            }
+            integration.isEnabled = true
+            integration.googleUserId = GoogleIDToken.userIdentifier(from: tokens.idToken)
 
             try await googleIntegrationRepository.setRefreshToken(tokens.refreshToken)
             try await googleIntegrationRepository.update(integration)
